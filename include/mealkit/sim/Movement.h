@@ -22,19 +22,19 @@ namespace mealkit::sim {
 MEALKIT_ENUM(MoveMode, u8, Kinematic, Capsule, Floating, Ragdoll);
 
 MEALKIT_STRUCT(MoveTuning) {
-    MEALKIT_FIELD(f32, speed, 7.0f, "Speed (m/s)");
+    MEALKIT_FIELD(f32, speed, 7.0f, "Speed (m/s)|group=Movement");
     MEALKIT_FIELD(f32, groundAccel, 12.0f, "Ground acceleration (1/s)");
     MEALKIT_FIELD(f32, airAccel, 3.0f, "Air acceleration (1/s)");
-    MEALKIT_FIELD(f32, jumpSpeed, 8.0f, "Jump speed (m/s)");
+    MEALKIT_FIELD(f32, jumpSpeed, 8.0f, "Jump speed (m/s)|group=Jump and ground");
     MEALKIT_FIELD(f32, jumpMaxRise, 1.0f, "No jump while rising faster than this (m/s)");
     MEALKIT_FIELD(f32, groundProbe, 0.12f, "Ground detection margin (m)");
-    MEALKIT_FIELD(f32, maxSlope, 50.0f, "Kinematic: steepest walkable slope (degrees)");
+    MEALKIT_FIELD(f32, maxSlope, 50.0f, "Kinematic: steepest walkable slope (degrees)|group=Kinematic");
     MEALKIT_FIELD(f32, stepUp, 0.4f, "Kinematic: step height (m)");
     MEALKIT_FIELD(f32, stickDown, 0.5f, "Kinematic: snap to floor below (m)");
-    MEALKIT_FIELD(f32, floatHeight, 0.3f, "Floating: hover gap under the capsule (m)");
+    MEALKIT_FIELD(f32, floatHeight, 0.3f, "Floating: hover gap under the capsule (m)|group=Floating");
     MEALKIT_FIELD(f32, floatSpring, 300.0f, "Floating: spring (1/s²)");
     MEALKIT_FIELD(f32, floatDamping, 25.0f, "Floating: damping (1/s)");
-    MEALKIT_FIELD(f32, ragdollHover, 0.03f, "Ragdoll: gap kept under the feet (m)");
+    MEALKIT_FIELD(f32, ragdollHover, 0.03f, "Ragdoll: gap kept under the feet (m)|group=Ragdoll");
     MEALKIT_FIELD(f32, ragdollTorque, 600.0f, "Ragdoll: motor torque (N·m, the chest gets about this much)");
     MEALKIT_FIELD(f32, ragdollLimp, 0.03f, "Ragdoll: motor torque while knocked down (fraction)");
     MEALKIT_FIELD(f32, ragdollFrequency, 8.0f, "Ragdoll: motor stiffness (Hz)");
