@@ -12,7 +12,8 @@
 
 // AI pathfinding on a 2D grid with height layers (docs/CODING_MODEL.md "Pathfinding").
 //   bakeNavGrid(): after the scene's static bodies are created (before dynamic ones), rays down every cell column find floors
-//                  (several per column: bridges, upper floors), keep those with headroom, then shrink by the agent radius.
+//                  (several per column: bridges, upper floors), keep those with headroom, block cells next to solids thinner
+//                  than a cell (horizontal rays between neighbor centres), then shrink by the agent radius.
 //   findPath():    A* over the cells (8 neighbors, a step up/down within stepHeight). Integer costs, open list ordered by (cost, node number),
 //                  so the result is the same on every peer. Limit the number of searches per tick in the game and run them in a fixed order.
 // The grid is derived from scene collision (already in the content hash) on every peer the same way, so it isn't state:
@@ -141,6 +142,41 @@ inline NavGrid bakeNavGrid(const physics::PhysicsWorld& world, Vec3 min, Vec3 ma
                 y = floor - kSkin;
             }
         }
+    }
+
+    // Solids thinner than a cell (a 0.4 m wall, a window sill) can stand between two centres where no down ray sees them.
+    // Between each pair of connected neighbors (+x and +z of every walkable node), horizontal rays from one centre to the other at
+    // knee height (above any step) and head height (within both columns' headroom); a hit blocks the cell on whose side it lies,
+    // and the radius pass below keeps agents off it. Reads only the column pass's flags, so the result doesn't depend on pair order.
+    {
+        std::vector<u8> open = g.flags;
+        static constexpr u32 kSx[2] = {1, 0}, kSz[2] = {0, 1};
+        for (u32 z = 0; z < g.depth; ++z) {
+            for (u32 x = 0; x < g.width; ++x) {
+                for (u32 l = 0; l < g.layers; ++l) {
+                    const u32 n = g.node(x, z, l);
+                    if (!g.walkable(n)) continue;
+                    for (u32 d = 0; d < 2; ++d) {
+                        const u32 nx = x + kSx[d], nz = z + kSz[d];
+                        if (nx >= g.width || nz >= g.depth) continue;
+                        const u32 m = g.layerNear(nx, nz, g.height[n], g.stepHeight);
+                        if (m == NavGrid::kNone) continue;
+                        const f32 lo = std::min(g.height[n], g.height[m]), hi = std::max(g.height[n], g.height[m]);
+                        const f32 knee = hi + g.stepHeight + kSkin, head = lo + s.agentHeight - kSkin;
+                        const f32 px = min.x + (static_cast<f32>(x) + 0.5f) * g.cellSize;
+                        const f32 pz = min.z + (static_cast<f32>(z) + 0.5f) * g.cellSize;
+                        const Vec3 dir{static_cast<f32>(kSx[d]) * g.cellSize, 0.0f, static_cast<f32>(kSz[d]) * g.cellSize};
+                        for (u32 k = 0; k < 2; ++k) {
+                            const f32 y = k == 0 ? knee : head;
+                            if (k == 1 && head <= knee) break; // short agents: the knee ray already covers them
+                            physics::RayHit hit;
+                            if (world.castRay({px, y, pz}, dir, hit)) open[hit.fraction < 0.5f ? n : m] = NavGrid::kBlocked;
+                        }
+                    }
+                }
+            }
+        }
+        g.flags = std::move(open);
     }
 
     // Keep the agent radius away from walls, drops and the area edge: every cell within r rings needs a floor within stepHeight
