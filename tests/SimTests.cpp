@@ -1,0 +1,364 @@
+// Unit tests of the sim module, built into the engine's mealkit_tests (engine repo builds only; docs/ENGINE_MODULES.md "Tests").
+//   mealkit_tests --only sim
+#include <limits>
+#include <atomic>
+
+#include "mealkit/core/SystemRegistry.h"
+#include "mealkit/core/Composition.h"
+#include "mealkit/core/DetMath.h"
+#include "mealkit/core/Hash.h"
+#include "mealkit/core/Log.h"
+#include "mealkit/core/Memory.h"
+#include "mealkit/core/Random.h"
+#if MEALKIT_TEST_FRONT // front end (bug reports, audio): not in the Linux/macOS headless build
+#include "mealkit/platform/ProcessPool.h"
+#include <chrono>
+#include <thread>
+#endif
+#include "mealkit/core/Zip.h"
+#include "mealkit/jobs/Jobs.h"
+#include "mealkit/core/Clock.h"
+#include "mealkit/platform/Socket.h"
+#include "mealkit/core/Reflect.h"
+#include "mealkit/core/TextFormat.h"
+#include "mealkit/physics/PhysicsWorld.h"
+#include "mealkit/platform/Input.h"
+#include "mealkit/platform/Pack.h"
+#include "mealkit/platform/Paths.h"
+#include "mealkit/sim/Commands.h"
+#include "mealkit/sim/Movement.h"
+#include "mealkit/sim/NavGrid.h"
+#include "mealkit/sim/Pool.h"
+#include "mealkit/sim/TickEvents.h"
+#include "mealkit/sim/TickTimer.h"
+
+#include "TestRegistry.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+using namespace mealkit;
+
+namespace {
+
+struct Item {
+    u32 value = 0;
+};
+
+u32 countIter(const sim::Pool<Item>& p) {
+    u32 n = 0;
+    for (auto [id, it] : p) {
+        (void)it;
+        TEST_CHECK(p.get(id) != nullptr);
+        ++n;
+    }
+    return n;
+}
+
+TEST_CASE(sim, pool) {
+    using sim::Id;
+    using sim::Pool;
+    Pool<Item> p;
+    p.init(3);
+    const Id<Item> a = p.create({1});
+    const Id<Item> b = p.create({2});
+    TEST_CHECK(a.slot == 0 && b.slot == 1);
+    TEST_CHECK(p.get(a) && p.get(a)->value == 1); // get works even on the creation tick
+    TEST_CHECK(countIter(p) == 0);                // not in iteration on the creation tick
+    p.endTick();
+    TEST_CHECK(countIter(p) == 2);
+
+    u32 seen = 0;
+    for (auto [id, it] : p) { // created during iteration: not in this tick's iteration
+        ++seen;
+        if (it.value == 1) p.create({3});
+    }
+    TEST_CHECK(seen == 2);
+    TEST_CHECK(p.count() == 3);
+
+    p.destroy(a);
+    p.destroy(a); // deleting twice is ignored
+    TEST_CHECK(p.get(a) == nullptr);
+    TEST_CHECK(countIter(p) == 1);
+    u32 destroyed = 0;
+    p.endTick([&](Item& it) {
+        TEST_CHECK(it.value == 1);
+        ++destroyed;
+    });
+    TEST_CHECK(destroyed == 1 && p.count() == 2 && countIter(p) == 2);
+
+    const Id<Item> c = p.create({5}); // slot reuse: the old id has a different generation, so it's invalid
+    TEST_CHECK(c.slot == 0 && c.generation == 2);
+    TEST_CHECK(p.get(a) == nullptr && p.get(c)->value == 5);
+    p.destroy(c); // delete on the creation tick
+    p.endTick();
+    TEST_CHECK(p.count() == 2 && p.get(c) == nullptr);
+
+    Pool<Item> x, y; // same result regardless of deletion order
+    x.init(4);
+    y.init(4);
+    Id<Item> xi[4], yi[4];
+    for (u32 i = 0; i < 4; ++i) {
+        xi[i] = x.create({i});
+        yi[i] = y.create({i});
+    }
+    x.endTick();
+    y.endTick();
+    x.destroy(xi[3]);
+    x.destroy(xi[1]);
+    y.destroy(yi[1]);
+    y.destroy(yi[3]);
+    x.endTick();
+    y.endTick();
+    Hasher hx, hy;
+    x.hashState(hx);
+    y.hashState(hy);
+    TEST_CHECK(hx.value == hy.value);
+    TEST_CHECK(x.create().slot == y.create().slot);
+}
+
+TEST_CASE(sim, tick_timer_and_events) {
+    sim::TickTimer t;
+    TEST_CHECK(t.ready(0));
+    t.start(10, 15);
+    TEST_CHECK(!t.ready(24) && t.ready(25) && t.remaining(20) == 5 && t.remaining(30) == 0);
+
+    sim::TickEvents<Item, 2> ev;
+    ev.push({1});
+    ev.push({2});
+    TEST_CHECK(ev.size() == 2);
+    ev.clear();
+    TEST_CHECK(ev.size() == 0 && ev.begin() == ev.end());
+}
+
+// Movement modes: each mode walks on the ground, the kinematic one climbs a step, and a snapshot as bytes
+// (with a character created and destroyed after it) restores the same per-tick hashes in another world
+TEST_CASE(sim, movement_modes) {
+    struct Run {
+        physics::PhysicsWorld w;
+        sim::Mover movers[3];
+    };
+    const sim::MoveTuning tuning;
+    auto build = [&](Run& r) {
+        r.w.init(1024, 2);
+        r.w.setGravity({0.0f, -20.0f, 0.0f});
+        physics::BodyDesc ground;
+        ground.motion = physics::Motion::Static;
+        ground.position = {0.0f, -0.5f, 0.0f};
+        r.w.createBox({30.0f, 0.5f, 30.0f}, ground);
+        ground.position = {0.0f, 0.15f, 6.0f}; // a 0.3 m step across every lane
+        r.w.createBox({30.0f, 0.15f, 1.0f}, ground);
+        for (u32 i = 0; i < 3; ++i) {
+            sim::MoverShape shape;
+            shape.position = {static_cast<f32>(i) * 3.0f, 1.0f, 0.0f};
+            r.movers[i] = sim::createMover(r.w, static_cast<sim::MoveMode>(i), shape, tuning);
+        }
+    };
+    auto run = [&](Run& r, int from, int ticks) {
+        std::vector<u64> hashes;
+        for (int t = from; t < from + ticks; ++t) {
+            sim::MoveIntent intent;
+            intent.wish = {0.0f, 0.0f, t >= 60 && t < 120 ? 1.0f : 0.0f}; // stand, walk for 2 s, stand onto the step
+            intent.jump = t == 40;
+            for (sim::Mover& m : r.movers) sim::move(r.w, m, intent, tuning, 1.0f, {0.0f, -20.0f, 0.0f}, 1.0f / 30.0f);
+            r.w.step(1.0f / 30.0f, 2);
+            Vec3 p, v;
+            for (sim::Mover& m : r.movers) sim::senseMover(r.w, m, tuning, p, v);
+            Hasher h;
+            r.w.hashState(h);
+            hashes.push_back(h.value);
+        }
+        return hashes;
+    };
+    Run a;
+    build(a);
+    run(a, 0, 35);
+    Vec3 p, v;
+    for (sim::Mover& m : a.movers) {
+        sim::senseMover(a.w, m, tuning, p, v);
+        TEST_CHECK(m.grounded == 1u);
+        TEST_CHECK(p.y > 0.8f && p.y < 1.5f); // standing, not sunk or flying (floating hovers a little)
+    }
+    physics::PhysicsSnapshot snap, received;
+    a.w.save(snap);
+    std::vector<u8> bytes;
+    snap.write(bytes);
+    TEST_CHECK(received.read(bytes.data(), bytes.size()));
+
+    const std::vector<u64> first = run(a, 35, 60);
+    sim::senseMover(a.w, a.movers[0], tuning, p, v);
+    TEST_CHECK(p.z > 6.0f && p.y > 1.1f); // kinematic walked up onto the step
+    Run b;
+    build(b);
+    sim::Mover extra = sim::createMover(b.w, sim::MoveMode::Kinematic, {}, tuning); // different state before loading
+    sim::destroyMover(b.w, extra);
+    b.w.clearBodies();
+    TEST_CHECK(b.w.restore(received));
+    // Movers' own fields (grounded, gap) are game state that the game's snapshot carries: take them from a second run at tick 35
+    Run c;
+    build(c);
+    run(c, 0, 35);
+    for (u32 i = 0; i < 3; ++i) b.movers[i] = c.movers[i];
+    TEST_CHECK(run(b, 35, 60) == first);
+}
+
+// Active ragdoll: 4 ragdolls stand up, walk, get knocked down and get up again; a snapshot as bytes (with a ragdoll
+// created and destroyed after it, which reorders joints) restores the same per-tick hashes, and thread count doesn't matter
+TEST_CASE(sim, ragdoll_movement) {
+    struct Run {
+        physics::PhysicsWorld w;
+        sim::Mover movers[4];
+    };
+    const sim::MoveTuning tuning;
+    const Vec3 gravity{0.0f, -20.0f, 0.0f};
+    const f32 dt = 1.0f / 30.0f;
+    auto build = [&](Run& r, u32 threads) {
+        r.w.init(1024, threads);
+        r.w.setGravity(gravity);
+        physics::BodyDesc ground;
+        ground.motion = physics::Motion::Static;
+        ground.position = {0.0f, -0.5f, 0.0f};
+        r.w.createBox({30.0f, 0.5f, 30.0f}, ground);
+        for (u32 i = 0; i < 4; ++i) {
+            sim::MoverShape shape;
+            shape.position = {static_cast<f32>(i) * 2.0f, 0.95f, 0.0f};
+            shape.group = i + 1;
+            r.movers[i] = sim::createMover(r.w, sim::MoveMode::Ragdoll, shape, tuning);
+        }
+    };
+    f64 stepSeconds = 0.0;
+    auto run = [&](Run& r, int from, int ticks) {
+        std::vector<u64> hashes;
+        for (int t = from; t < from + ticks; ++t) {
+            sim::MoveIntent intent;
+            intent.wish = {0.0f, 0.0f, t >= 60 && t < 120 ? 1.0f : 0.0f}; // stand, walk for 2 s, stand
+            if (t == 150) sim::knockRagdoll(r.w, r.movers[1], 30, {6.0f, 4.0f, 0.0f});
+            const f64 start = nowSeconds();
+            for (sim::Mover& m : r.movers) sim::move(r.w, m, intent, tuning, 1.0f, gravity, dt);
+            r.w.step(dt, 2);
+            Vec3 p, v;
+            for (sim::Mover& m : r.movers) sim::senseMover(r.w, m, tuning, p, v);
+            stepSeconds += nowSeconds() - start;
+            Hasher h;
+            r.w.hashState(h);
+            hashes.push_back(h.value);
+        }
+        return hashes;
+    };
+    auto upright = [](const physics::PhysicsWorld& w, const sim::Mover& m) {
+        return rotate(w.rotation(m.body), Vec3{0.0f, 1.0f, 0.0f}).y; // 1 = pelvis level
+    };
+    Run a;
+    build(a, 2);
+    TEST_CHECK(a.w.jointCount() == 4 * sim::kRagdollJoints);
+    run(a, 0, 60);
+    Vec3 p, v;
+    for (sim::Mover& m : a.movers) {
+        sim::senseMover(a.w, m, tuning, p, v);
+        TEST_CHECK(m.grounded == 1u);
+        TEST_CHECK(p.y > 0.8f && p.y < 1.2f); // standing capsule center ~0.9 m
+        TEST_CHECK(upright(a.w, m) > 0.95f);
+    }
+    run(a, 60, 90);
+    sim::senseMover(a.w, a.movers[0], tuning, p, v);
+    TEST_CHECK(p.z > 6.0f);                          // walked forward
+    TEST_CHECK(upright(a.w, a.movers[0]) > 0.9f);
+    const f64 perTick = stepSeconds / 150.0 * 1000.0;
+    std::printf("  4 ragdolls (44 bodies, 40 joints): %.3f ms per tick\n", perTick);
+
+    physics::PhysicsSnapshot snap, received;
+    a.w.save(snap);
+    std::vector<u8> bytes;
+    snap.write(bytes);
+    TEST_CHECK(received.read(bytes.data(), bytes.size()));
+    const sim::Mover saved[4] = {a.movers[0], a.movers[1], a.movers[2], a.movers[3]};
+    // After the snapshot: an extra ragdoll comes and goes (Jolt swap-removes its joints), then the knockdown
+    sim::MoverShape extraShape;
+    extraShape.position = {-4.0f, 0.95f, 0.0f};
+    extraShape.group = 9;
+    sim::Mover extra = sim::createMover(a.w, sim::MoveMode::Ragdoll, extraShape, tuning);
+    a.w.destroyJoint(extra.ragdoll.joints[3]); // out of order on purpose
+    sim::destroyMover(a.w, extra);
+    TEST_CHECK(a.w.restore(snap)); // back to the snapshot in the same world
+    for (u32 i = 0; i < 4; ++i) a.movers[i] = saved[i];
+    const std::vector<u64> first = run(a, 150, 60);
+    TEST_CHECK(a.movers[1].ragdoll.limpTicks == 0u);
+    sim::senseMover(a.w, a.movers[1], tuning, p, v);
+    TEST_CHECK(upright(a.w, a.movers[1]) > 0.8f); // got up again within a second after the knockdown
+
+    Run b;
+    build(b, 4); // other thread count, restored from bytes
+    b.w.clearBodies();
+    TEST_CHECK(b.w.restore(received));
+    for (u32 i = 0; i < 4; ++i) b.movers[i] = saved[i];
+    TEST_CHECK(run(b, 150, 60) == first);
+}
+
+// Nav grid: a 0.4 m wall between two open areas falls between two rows of 0.5 m cell centres. The bake still blocks it,
+// so findPath goes around its end; with no gap the goal is unreachable; two bakes give the same grid
+TEST_CASE(sim, navgrid_thin_wall) {
+    auto bake = [](physics::PhysicsWorld& w, f32 wallEndZ) {
+        w.init(64, 1);
+        physics::BodyDesc d;
+        d.motion = physics::Motion::Static;
+        d.position = {0.0f, -0.5f, 0.0f};
+        w.createBox({6.0f, 0.5f, 6.0f}, d);
+        const f32 halfZ = (wallEndZ + 6.0f) * 0.5f;
+        d.position = {0.0f, 1.5f, wallEndZ - halfZ}; // x -0.2..0.2: between the centres at -0.25 and 0.25
+        w.createBox({0.2f, 1.5f, halfZ}, d);
+        w.optimize();
+        return sim::bakeNavGrid(w, {-5.0f, -1.0f, -5.0f}, {5.0f, 4.0f, 5.0f}, sim::NavBakeSettings{});
+    };
+    physics::PhysicsWorld w;
+    const sim::NavGrid g = bake(w, 2.0f); // wall from z = -6 to 2, gap of 3 m at z 2..5
+    TEST_CHECK(g.width == 20 && g.depth == 20);
+    for (u32 z = 0; z < 14; ++z) // rows with centres up to z = 1.75
+        for (u32 x = 9; x <= 10; ++x) TEST_CHECK(g.layerNear(x, z, 0.0f, 0.5f) == sim::NavGrid::kNone);
+    sim::NavSearch search;
+    Vec3 points[64];
+    u32 count = 0;
+    TEST_CHECK(sim::findPath(g, search, {-3.0f, 0.0f, -3.0f}, {3.0f, 0.0f, -3.0f}, points, 64, count) == sim::PathResult::Found);
+    TEST_CHECK(count > 1);
+    Vec3 prev{-3.0f, 0.0f, -3.0f};
+    bool aroundEnd = true;
+    for (u32 i = 0; i < count; ++i) { // every segment that crosses x = 0 does so past the wall's end
+        const Vec3 p = points[i];
+        if ((prev.x < 0.0f) != (p.x < 0.0f)) {
+            const f32 t = prev.x / (prev.x - p.x);
+            aroundEnd = aroundEnd && prev.z + (p.z - prev.z) * t > 2.0f;
+        }
+        prev = p;
+    }
+    TEST_CHECK(aroundEnd);
+    TEST_CHECK(std::abs(points[count - 1].x - 3.0f) < 0.5f && std::abs(points[count - 1].z + 3.0f) < 0.5f);
+
+    physics::PhysicsWorld again;
+    const sim::NavGrid g2 = bake(again, 2.0f);
+    Hasher h1, h2;
+    g.hash(h1);
+    g2.hash(h2);
+    TEST_CHECK(h1.value == h2.value);
+
+    physics::PhysicsWorld closed;
+    const sim::NavGrid g3 = bake(closed, 6.0f); // wall across the whole area
+    TEST_CHECK(sim::findPath(g3, search, {-3.0f, 0.0f, -3.0f}, {3.0f, 0.0f, -3.0f}, points, 64, count) != sim::PathResult::Found);
+
+    physics::PhysicsWorld big; // bake time for a 64 m map with 0.4 m walls every 4 m
+    big.init(256, 1);
+    physics::BodyDesc d;
+    d.motion = physics::Motion::Static;
+    d.position = {0.0f, -0.5f, 0.0f};
+    big.createBox({33.0f, 0.5f, 33.0f}, d);
+    for (int i = -7; i <= 7; ++i) {
+        d.position = {static_cast<f32>(i) * 4.0f, 1.5f, -4.0f};
+        big.createBox({0.2f, 1.5f, 24.0f}, d);
+    }
+    big.optimize();
+    const f64 start = nowSeconds();
+    const sim::NavGrid gb = sim::bakeNavGrid(big, {-32.0f, -1.0f, -32.0f}, {32.0f, 4.0f, 32.0f}, sim::NavBakeSettings{});
+    std::printf("  nav bake 64 m (%u x %u cells): %.1f ms\n", gb.width, gb.depth, (nowSeconds() - start) * 1000.0);
+}
+
+} // namespace
