@@ -28,7 +28,7 @@ MEALKIT_STRUCT(MoveTuning) {
     MEALKIT_FIELD(f32, jumpSpeed, 8.0f, "Jump speed (m/s)|group=Jump and ground");
     MEALKIT_FIELD(f32, jumpMaxRise, 1.0f, "No jump while rising faster than this (m/s)");
     MEALKIT_FIELD(f32, groundProbe, 0.12f, "Ground detection margin (m)");
-    MEALKIT_FIELD(f32, maxSlope, 50.0f, "Kinematic: steepest walkable slope (degrees)|group=Kinematic");
+    MEALKIT_FIELD(f32, maxSlope, 50.0f, "Kinematic/Floating: steepest walkable slope (degrees)|group=Kinematic");
     MEALKIT_FIELD(f32, stepUp, 0.4f, "Kinematic: step height (m)");
     MEALKIT_FIELD(f32, stickDown, 0.5f, "Kinematic: snap to floor below (m)");
     MEALKIT_FIELD(f32, floatHeight, 0.3f, "Floating: hover gap under the capsule (m)|group=Floating");
@@ -64,6 +64,7 @@ MEALKIT_STRUCT(Mover) {
     MEALKIT_FIELD(f32, halfHeight, 0.0f, "Half height (m)");
     MEALKIT_FIELD(u32, grounded, 0, "Grounded");
     MEALKIT_FIELD(f32, groundGap, 0.0f, "Floating/Ragdoll: distance from the capsule bottom to the ground (m, -1 if none in reach)");
+    MEALKIT_FIELD(Vec3, groundNormal, (Vec3{0.0f, 1.0f, 0.0f}), "Floating: normal of the ground under the capsule");
     MEALKIT_FIELD(Ragdoll, ragdoll, {}, "Ragdoll: parts and joints");
 };
 
@@ -178,6 +179,19 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
         world.setLinearVelocity(m.body, v);
         break;
     case MoveMode::Floating:
+        // Steeper than maxSlope underfoot (senseMover gave no ground): no spring, gravity slides it down, and the part of the move that
+        // goes into the slope is dropped, so a cliff is a wall and not a slow climb
+        if (m.groundNormal.y < detCos(t.maxSlope * (kDetPi / 180.0f))) { // const-ok: degrees → radians
+            const f32 h = std::sqrt(m.groundNormal.x * m.groundNormal.x + m.groundNormal.z * m.groundNormal.z);
+            if (h > 0.0f) {
+                const f32 nx = m.groundNormal.x / h, nz = m.groundNormal.z / h;
+                const f32 into = v.x * nx + v.z * nz;
+                if (into < 0.0f) {
+                    v.x -= into * nx;
+                    v.z -= into * nz;
+                }
+            }
+        }
         if (jumped) v.y = t.jumpSpeed;
         else if (m.groundGap >= 0.0f) // ground within reach: spring toward the hover gap, damped (cancels gravity at rest)
             v.y += ((t.floatHeight - m.groundGap) * t.floatSpring - v.y * t.floatDamping - gravity.y) * dt;
@@ -237,8 +251,11 @@ inline void senseMover(const physics::PhysicsWorld& world, Mover& m, const MoveT
     const f32 reach = m.halfHeight + t.groundProbe + (m.mode == MoveMode::Floating ? t.floatHeight * 2.0f : 0.0f);
     physics::RayHit hit;
     const bool hitGround = world.castRay(position, {0.0f, -reach, 0.0f}, hit, m.body);
-    m.groundGap = hitGround ? hit.fraction * reach - m.halfHeight : -1.0f;
-    m.grounded = hitGround && (m.mode != MoveMode::Floating || m.groundGap <= t.floatHeight + t.groundProbe) ? 1u : 0u;
+    // Floating: ground steeper than maxSlope doesn't hold the capsule up (move() slides it off)
+    const bool steep = m.mode == MoveMode::Floating && hitGround && hit.normal.y < detCos(t.maxSlope * (kDetPi / 180.0f)); // const-ok: degrees → radians
+    m.groundNormal = hitGround ? hit.normal : Vec3{0.0f, 1.0f, 0.0f};
+    m.groundGap = hitGround && !steep ? hit.fraction * reach - m.halfHeight : -1.0f;
+    m.grounded = hitGround && !steep && (m.mode != MoveMode::Floating || m.groundGap <= t.floatHeight + t.groundProbe) ? 1u : 0u;
 }
 
 } // namespace mealkit::sim

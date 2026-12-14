@@ -298,6 +298,61 @@ TEST_CASE(sim, ragdoll_movement) {
 
 // Nav grid: a 0.4 m wall between two open areas falls between two rows of 0.5 m cell centres. The bake still blocks it,
 // so findPath goes around its end; with no gap the goal is unreachable; two bakes give the same grid
+// move.maxSlope for Floating: a 20 degree ramp is walked up, a 60 degree one is a wall (the move into it is dropped), and the nav bake
+// leaves the steep one out with the same angle
+TEST_CASE(sim, floating_max_slope) {
+    physics::PhysicsWorld w;
+    w.init(64, 2);
+    w.setGravity({0.0f, -20.0f, 0.0f});
+    physics::BodyDesc d;
+    d.motion = physics::Motion::Static;
+    d.position = {0.0f, -0.5f, 0.0f};
+    w.createBox({20.0f, 0.5f, 20.0f}, d);
+    const f32 degrees[2] = {20.0f, 60.0f};
+    const f32 half = 3.0f; // ramp half length
+    for (u32 i = 0; i < 2; ++i) {
+        const f32 a = degrees[i] * (3.14159265f / 180.0f);
+        d.position = {static_cast<f32>(i) * 6.0f, std::sin(a) * half, 2.0f + std::cos(a) * half};
+        d.rotation = quatFromAxisAngle({1.0f, 0.0f, 0.0f}, -a);
+        w.createBox({1.5f, 0.05f, half}, d);
+    }
+    w.optimize();
+    sim::MoveTuning tuning;
+    sim::Mover movers[2];
+    for (u32 i = 0; i < 2; ++i) {
+        sim::MoverShape shape;
+        shape.position = {static_cast<f32>(i) * 6.0f, 1.0f, 0.0f};
+        movers[i] = sim::createMover(w, sim::MoveMode::Floating, shape, tuning);
+    }
+    Vec3 p[2], v;
+    f32 top[2] = {0.0f, 0.0f};
+    for (int t = 0; t < 150; ++t) {
+        sim::MoveIntent intent;
+        intent.wish = {0.0f, 0.0f, t >= 20 ? 1.0f : 0.0f};
+        for (sim::Mover& m : movers) sim::move(w, m, intent, tuning, 1.0f, {0.0f, -20.0f, 0.0f}, 1.0f / 30.0f);
+        w.step(1.0f / 30.0f, 2);
+        for (u32 i = 0; i < 2; ++i) {
+            sim::senseMover(w, movers[i], tuning, p[i], v);
+            top[i] = std::max(top[i], p[i].y);
+        }
+    }
+    std::printf("  floating: highest on the 20 deg ramp %.2f, on the 60 deg one %.2f (stopped at z %.2f)\n", top[0], top[1], p[1].z);
+    TEST_CHECK(top[0] > 2.5f); // up the gentle ramp (it walks off the far end later)
+    TEST_CHECK(top[1] < 1.6f && p[1].z < 3.0f); // stopped at the foot of the steep one
+
+    sim::NavBakeSettings s;
+    s.maxSlope = tuning.maxSlope;
+    const sim::NavGrid g = sim::bakeNavGrid(w, {-2.0f, -1.0f, -1.0f}, {8.0f, 7.0f, 8.0f}, s);
+    const auto floorAt = [&](f32 x, f32 z) {
+        const u32 cx = static_cast<u32>((x + 2.0f) / g.cellSize), cz = static_cast<u32>((z + 1.0f) / g.cellSize);
+        for (u32 l = 0; l < g.layers; ++l)
+            if (g.walkable(g.node(cx, cz, l)) && g.height[g.node(cx, cz, l)] > 0.3f) return true;
+        return false;
+    };
+    TEST_CHECK(floorAt(0.0f, 4.5f));  // on the 20 degree ramp
+    TEST_CHECK(!floorAt(6.0f, 3.0f)); // on the 60 degree ramp
+}
+
 TEST_CASE(sim, navgrid_thin_wall) {
     auto bake = [](physics::PhysicsWorld& w, f32 wallEndZ) {
         w.init(64, 1);

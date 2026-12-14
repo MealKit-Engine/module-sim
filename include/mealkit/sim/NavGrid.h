@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mealkit/core/DetMath.h"
 #include "mealkit/core/Hash.h"
 #include "mealkit/core/Reflect.h"
 #include "mealkit/physics/PhysicsWorld.h"
@@ -26,6 +27,7 @@ MEALKIT_STRUCT(NavBakeSettings) {
     MEALKIT_FIELD(f32, agentRadius, 0.45f, "Agent radius: distance kept from walls and edges (m)");
     MEALKIT_FIELD(f32, stepHeight, 0.4f, "Highest step between neighbor cells (m)");
     MEALKIT_FIELD(u32, maxLayers, 4, "Floors per cell column");
+    MEALKIT_FIELD(f32, maxSlope, 50.0f, "Steepest walkable floor (degrees; give the movers' move.maxSlope)");
 };
 
 struct NavGrid {
@@ -116,6 +118,7 @@ inline NavGrid bakeNavGrid(const physics::PhysicsWorld& world, Vec3 min, Vec3 ma
     const f32 drop = max.y - min.y;
     if (drop <= 0.0f) return g;
     constexpr f32 kSkin = 0.05f; // const-ok: gap above a floor for the headroom ray / below it to look for the next floor
+    const f32 minNormalY = detCos(s.maxSlope * (kDetPi / 180.0f)); // const-ok: degrees → radians
 
     for (u32 z = 0; z < g.depth; ++z) {
         for (u32 x = 0; x < g.width; ++x) {
@@ -134,7 +137,7 @@ inline NavGrid bakeNavGrid(const physics::PhysicsWorld& world, Vec3 min, Vec3 ma
                 const f32 floor = y + (min.y - y) * hit.fraction;
                 physics::RayHit roof;
                 const bool clear = !world.castRay({px, floor + kSkin, pz}, {0.0f, s.agentHeight, 0.0f}, roof);
-                if (clear) {
+                if (clear && hit.normal.y >= minNormalY) { // too steep: a cliff face, not a floor (and the next ray looks under it)
                     const u32 n = g.node(x, z, layer++);
                     g.height[n] = floor;
                     g.flags[n] = NavGrid::kWalkable;
