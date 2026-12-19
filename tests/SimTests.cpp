@@ -28,6 +28,7 @@
 #include "mealkit/sim/Commands.h"
 #include "mealkit/sim/Movement.h"
 #include "mealkit/sim/NavGrid.h"
+#include "mealkit/sim/NavMesh.h"
 #include "mealkit/sim/Pool.h"
 #include "mealkit/sim/TickEvents.h"
 #include "mealkit/sim/TickTimer.h"
@@ -414,6 +415,87 @@ TEST_CASE(sim, navgrid_thin_wall) {
     const f64 start = nowSeconds();
     const sim::NavGrid gb = sim::bakeNavGrid(big, {-32.0f, -1.0f, -32.0f}, {32.0f, 4.0f, 32.0f}, sim::NavBakeSettings{});
     std::printf("  nav bake 64 m (%u x %u cells): %.1f ms\n", gb.width, gb.depth, (nowSeconds() - start) * 1000.0);
+}
+
+// Three quads in an L: (0,0)-(4,4), (4,0)-(8,4), (4,4)-(8,8) m. A straight line from the first to the last leaves the mesh, so the route bends at (4, 4).
+sim::NavMesh navMeshL(bool clockwise) {
+    std::vector<sim::NavVert> v;
+    for (i32 r = 0; r < 3; ++r) {
+        for (i32 c = 0; c < 3; ++c) v.push_back({c * 4000, 0, r * 4000});
+    }
+    std::vector<u32> idx = {0, 1, 4, 3, 1, 2, 5, 4, 4, 5, 8, 7};
+    if (clockwise) {
+        for (u32 p = 0; p < 3; ++p) std::reverse(idx.begin() + p * 4, idx.begin() + p * 4 + 4);
+    }
+    sim::NavMesh m;
+    TEST_CHECK(m.init(v, {4, 4, 4}, idx));
+    return m;
+}
+
+TEST_CASE(sim, navmesh_path) {
+    for (int cw = 0; cw < 2; ++cw) { // the winding of the input doesn't matter
+        const sim::NavMesh m = navMeshL(cw != 0);
+        sim::NavMeshSearch search;
+        Vec3 out[8];
+        u32 n = 0;
+        TEST_CHECK(sim::findNavPath(m, search, {1.0f, 0.0f, 3.5f}, {7.0f, 0.0f, 7.5f}, out, 8, n) == sim::PathResult::Found);
+        TEST_CHECK(n == 2 && out[0].x == 4.0f && out[0].z == 4.0f && out[1].x == 7.0f && out[1].z == 7.5f);
+        TEST_CHECK(sim::findNavPath(m, search, {1.0f, 0.0f, 1.0f}, {7.0f, 0.0f, 3.0f}, out, 8, n) == sim::PathResult::Found && n == 1);
+        TEST_CHECK(sim::findNavPath(m, search, {7.5f, 0.0f, 7.5f}, {1.0f, 0.0f, 3.5f}, out, 8, n) == sim::PathResult::Found && n == 2 &&
+                   out[0].x == 4.0f && out[0].z == 4.0f);
+        TEST_CHECK(sim::findNavPath(m, search, {1.0f, 0.0f, 3.5f}, {7.0f, 0.0f, 7.5f}, out, 1, n) == sim::PathResult::Found && n == 1); // maxPoints
+    }
+}
+
+TEST_CASE(sim, navmesh_serialize_and_validate) {
+    const sim::NavMesh m = navMeshL(false);
+    const std::vector<u8> bytes = m.serialize();
+    sim::NavMesh back;
+    TEST_CHECK(back.deserialize(bytes.data(), bytes.size()));
+    Hasher h1, h2;
+    m.hash(h1);
+    back.hash(h2);
+    TEST_CHECK(h1.value == h2.value && back.links == m.links);
+
+    std::vector<u8> bad = bytes;
+    bad.pop_back();
+    sim::NavMesh x;
+    TEST_CHECK(!x.deserialize(bad.data(), bad.size()) && x.empty());
+    bad = bytes;
+    bad[0] ^= 1; // magic
+    TEST_CHECK(!x.deserialize(bad.data(), bad.size()));
+    bad = bytes;
+    bad[20 + 9 * 12] = 99; // a polygon with 99 corners
+    TEST_CHECK(!x.deserialize(bad.data(), bad.size()));
+
+    // Concave, beyond the coordinate limit, no area, a bad index
+    TEST_CHECK(!x.init({{0, 0, 0}, {4000, 0, 0}, {1000, 0, 1000}, {0, 0, 4000}}, {4}, {0, 1, 2, 3}));
+    TEST_CHECK(!x.init({{0, 0, 0}, {600000, 0, 0}, {0, 0, 1000}}, {3}, {0, 1, 2}));
+    TEST_CHECK(!x.init({{0, 0, 0}, {1, 0, 0}, {2, 0, 0}}, {3}, {0, 1, 2}));
+    TEST_CHECK(!x.init({{0, 0, 0}, {1, 0, 0}, {0, 0, 1}}, {3}, {0, 1, 5}));
+}
+
+TEST_CASE(sim, navmesh_height_and_levels) {
+    // A flat quad, then a ramp rising 2 m over 4 m
+    sim::NavMesh ramp;
+    TEST_CHECK(ramp.init({{0, 0, 0}, {4000, 0, 0}, {4000, 0, 4000}, {0, 0, 4000}, {8000, 2000, 0}, {8000, 2000, 4000}}, {4, 4},
+                         {0, 1, 2, 3, 1, 4, 5, 2}));
+    sim::NavVert p;
+    TEST_CHECK(ramp.locate({6.0f, 1.0f, 2.0f}, p) == 1 && p.y == 1000);
+
+    // Two floors above each other, not connected
+    sim::NavMesh levels;
+    TEST_CHECK(levels.init({{0, 0, 0}, {4000, 0, 0}, {4000, 0, 4000}, {0, 0, 4000}, {0, 3000, 0}, {4000, 3000, 0}, {4000, 3000, 4000}, {0, 3000, 4000}},
+                           {4, 4}, {0, 1, 2, 3, 4, 5, 6, 7}));
+    TEST_CHECK(levels.locate({2.0f, 0.2f, 2.0f}, p) == 0);
+    TEST_CHECK(levels.locate({2.0f, 3.1f, 2.0f}, p) == 1);
+    TEST_CHECK(levels.locate({2.0f, 10.0f, 2.0f}, p) == sim::NavMesh::kNone);
+    TEST_CHECK(levels.locate({5.2f, 0.0f, 2.0f}, p) == sim::NavMesh::kNone);           // beyond the snap distance
+    TEST_CHECK(levels.locate({4.3f, 0.0f, 2.0f}, p) == 0 && p.x == 4000);              // snapped to the edge
+    sim::NavMeshSearch search;
+    Vec3 out[4];
+    u32 n = 0;
+    TEST_CHECK(sim::findNavPath(levels, search, {1.0f, 0.0f, 1.0f}, {1.0f, 3.0f, 1.0f}, out, 4, n) == sim::PathResult::None && n == 0);
 }
 
 } // namespace
