@@ -376,6 +376,28 @@ TEST_CASE(sim, water_volumes) {
     TEST_CHECK(sim::waterAt(water, {8.0f, -1.0f, 0.0f}) == &water[0]);
     TEST_CHECK(sim::waterDepth(water, {8.0f, 6.0f, 0.0f}) == 1.0f);
 
+    { // a current carries a floating body and isn't felt above the surface
+        scene::Scene river;
+        scene::Entity& e = river.add(scene::kTypeWater, "river");
+        e.position = {0.0f, -2.0f, 0.0f};
+        e.scale = {200.0f, 4.0f, 20.0f};
+        e.fields = {{"flow", "2 5 0"}};
+        const std::vector<sim::WaterVolume> flowing = sim::readWaterVolumes(river);
+        TEST_CHECK(sim::waterFlow(flowing, {0.0f, -1.0f, 0.0f}).x == 2.0f && sim::waterFlow(flowing, {0.0f, -1.0f, 0.0f}).y == 0.0f);
+        TEST_CHECK(sim::waterFlow(flowing, {0.0f, 1.0f, 0.0f}).x == 0.0f);
+        physics::PhysicsWorld rw;
+        rw.init(8, 1);
+        rw.setGravity({0.0f, -20.0f, 0.0f});
+        physics::BodyDesc rd;
+        rd.position = {0.0f, 0.0f, 0.0f};
+        const physics::BodyId raft = rw.createBox({0.4f, 0.4f, 0.4f}, rd);
+        for (int t = 0; t < 300; ++t) {
+            sim::applyWater(rw, flowing, raft, 1.0f / 30.0f);
+            rw.step(1.0f / 30.0f, 2);
+        }
+        TEST_CHECK(rw.position(raft).x > 8.0f && std::abs(rw.position(raft).z) < 1.0f);
+    }
+
     physics::PhysicsWorld w;
     w.init(64, 1);
     w.setGravity({0.0f, -20.0f, 0.0f});
@@ -453,6 +475,19 @@ TEST_CASE(sim, water_movement) {
     TEST_CHECK(std::abs(v[2].z - tuning.speed) < 0.2f);
     TEST_CHECK(std::abs(v[3].z - tuning.speed * swim.wadeSpeed) < 0.2f);
     TEST_CHECK(std::abs(depth(0) - floating) < 0.1f); // still at the surface while swimming
+
+    { // a current: the swimmer goes with it, the wader by the part of its height under water, dry ground not at all
+        auto carried = [&](u32 i) {
+            for (int t = 0; t < 45; ++t) sim::move(w, movers[i], {}, tuning, 1.0f, gravity, kDt, depth(i), swim, {2.0f, 0.0f, 0.0f}),
+                w.step(kDt, 2), sim::senseMover(w, movers[i], tuning, p[i], v[i]);
+            return v[i].x;
+        };
+        const f32 swimmer = carried(0), wader = carried(1), dry = carried(2);
+        TEST_CHECK(std::abs(swimmer - 2.0f) < 0.2f);
+        TEST_CHECK(wader > 0.3f && wader < 1.2f);
+        TEST_CHECK(std::abs(dry) < 0.05f);
+        for (int t = 0; t < 45; ++t) tick(0.0f, false); // settle again
+    }
 
     physics::PhysicsSnapshot snap;
     w.save(snap);

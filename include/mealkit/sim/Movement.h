@@ -170,8 +170,9 @@ inline bool swimming(const Mover& m, f32 waterDepth, const SwimTuning& swim = Sw
 
 // Applies this tick's intent. Returns true when it jumped (for view notifications).
 // waterDepth: meters of water above the feet (sim::waterDepth, sim/Water.h), 0 when dry. A swimmer floats and can jump out from the surface.
+// flow: the current there (sim::waterFlow): swimmers go with it, waders by the part of their height under water.
 inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& intent, const MoveTuning& t, f32 speedScale,
-                 Vec3 gravity, f32 dt, f32 waterDepth = 0.0f, const SwimTuning& swim = SwimTuning{}) {
+                 Vec3 gravity, f32 dt, f32 waterDepth = 0.0f, const SwimTuning& swim = SwimTuning{}, Vec3 flow = {}) {
     Vec3 wish = intent.wish;
     const f32 wishLen2 = lengthSq(wish);
     if (wishLen2 > 1.0f) wish = wish / std::sqrt(wishLen2);
@@ -182,8 +183,14 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
 
     Vec3 v = moverVelocity(world, m);
     const f32 accel = std::min(1.0f, (swims ? swim.accel : m.grounded ? t.groundAccel : t.airAccel) * dt);
-    v.x += (wish.x * speed - v.x) * accel;
-    v.z += (wish.z * speed - v.z) * accel;
+    Vec3 target = wish * speed;
+    if ((swims || wades) && (flow.x != 0.0f || flow.z != 0.0f)) { // only then: still water computes exactly what it did before
+        const f32 drift = swims ? 1.0f : std::min(1.0f, waterDepth / height);
+        target.x += flow.x * drift;
+        target.z += flow.z * drift;
+    }
+    v.x += (target.x - v.x) * accel;
+    v.z += (target.z - v.z) * accel;
     // Swimmers jump from the surface only, floor or not
     const bool canJump = swims ? waterDepth <= swim.floatAt * height + t.groundProbe : m.grounded != 0;
     const bool jumped = canJump && intent.jump && v.y < t.jumpMaxRise;

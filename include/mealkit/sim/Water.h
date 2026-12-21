@@ -32,6 +32,7 @@ inline std::vector<WaterVolume> readWaterVolumes(const scene::Scene& scene) {
         v.water.buoyancy = f.buoyancy;
         v.water.linearDrag = f.linearDrag;
         v.water.angularDrag = f.angularDrag;
+        v.water.flow = {f.flow.x, 0.0f, f.flow.z}; // a current runs along the surface
         volumes.push_back(v);
     }
     return volumes;
@@ -53,6 +54,12 @@ inline const WaterVolume* waterAt(const std::vector<WaterVolume>& volumes, Vec3 
 inline f32 waterDepth(const std::vector<WaterVolume>& volumes, Vec3 point) {
     const WaterVolume* v = waterAt(volumes, point);
     return v && point.y < v->max.y ? v->max.y - point.y : 0.0f;
+}
+
+// The current at a point (m/s), zero when it is dry. Pass it to move() (sim/Movement.h) so characters drift with it
+inline Vec3 waterFlow(const std::vector<WaterVolume>& volumes, Vec3 point) {
+    const WaterVolume* v = waterAt(volumes, point);
+    return v && point.y < v->max.y ? v->water.flow : Vec3{};
 }
 
 // Buoyancy and drag on one body for this tick, by the volume at its center. liftScale multiplies the volume's buoyancy, for kinds that
