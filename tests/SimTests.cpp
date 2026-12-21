@@ -32,6 +32,7 @@
 #include "mealkit/sim/Pool.h"
 #include "mealkit/sim/TickEvents.h"
 #include "mealkit/sim/TickTimer.h"
+#include "mealkit/sim/Water.h"
 
 #include "TestRegistry.h"
 
@@ -352,6 +353,131 @@ TEST_CASE(sim, floating_max_slope) {
     };
     TEST_CHECK(floorAt(0.0f, 4.5f));  // on the 20 degree ramp
     TEST_CHECK(!floorAt(6.0f, 3.0f)); // on the 60 degree ramp
+}
+
+// Water volumes come from the scene's `water` objects; applyWater floats bodies by the volume they are in and lets heavy kinds sink
+TEST_CASE(sim, water_volumes) {
+    scene::Scene s;
+    scene::Entity& pool = s.add(scene::kTypeWater, "pool"); // surface at y = 0, floor at -4
+    pool.position = {0.0f, -2.0f, 0.0f};
+    pool.scale = {20.0f, 4.0f, 20.0f};
+    scene::Entity& balcony = s.add(scene::kTypeWater, "balcony pool"); // above it: surface at 7, floor at 5
+    balcony.position = {8.0f, 6.0f, 0.0f};
+    balcony.scale = {4.0f, 2.0f, 4.0f};
+    balcony.fields = {{"buoyancy", "3"}};
+    const std::vector<sim::WaterVolume> water = sim::readWaterVolumes(s);
+    TEST_CHECK(water.size() == 2 && water[0].max.y == 0.0f && water[0].water.buoyancy == 1.5f && water[1].water.buoyancy == 3.0f);
+    TEST_CHECK(sim::waterDepth(water, {0.0f, -1.5f, 0.0f}) == 1.5f);
+    TEST_CHECK(sim::waterDepth(water, {0.0f, 1.0f, 0.0f}) == 0.0f);   // above the surface
+    TEST_CHECK(sim::waterDepth(water, {30.0f, -1.0f, 0.0f}) == 0.0f); // beside it
+    TEST_CHECK(sim::waterDepth(water, {0.0f, -4.05f, 0.0f}) > 4.0f);  // feet resting on the bed still count
+    TEST_CHECK(sim::waterDepth(water, {0.0f, -5.0f, 0.0f}) == 0.0f);  // a room under the pool is dry
+    TEST_CHECK(sim::waterAt(water, {8.0f, 7.5f, 0.0f}) == &water[1]); // the nearest floor below wins
+    TEST_CHECK(sim::waterAt(water, {8.0f, -1.0f, 0.0f}) == &water[0]);
+    TEST_CHECK(sim::waterDepth(water, {8.0f, 6.0f, 0.0f}) == 1.0f);
+
+    physics::PhysicsWorld w;
+    w.init(64, 1);
+    w.setGravity({0.0f, -20.0f, 0.0f});
+    physics::BodyDesc d;
+    d.position = {0.0f, 1.0f, 0.0f};
+    const physics::BodyId floats = w.createBox({0.4f, 0.4f, 0.4f}, d);
+    d.position = {4.0f, 1.0f, 0.0f};
+    const physics::BodyId sinks = w.createBox({0.4f, 0.4f, 0.4f}, d);
+    d.position = {30.0f, 1.0f, 0.0f};
+    const physics::BodyId outside = w.createBox({0.4f, 0.4f, 0.4f}, d);
+    for (int t = 0; t < 300; ++t) {
+        sim::applyWater(w, water, floats, 1.0f / 30.0f);
+        sim::applyWater(w, water, sinks, 1.0f / 30.0f, 0.4f); // 1.5 * 0.4 = 0.6: heavier than water
+        sim::applyWater(w, water, outside, 1.0f / 30.0f);
+        w.step(1.0f / 30.0f, 2);
+    }
+    TEST_CHECK(w.position(floats).y > -0.5f && w.position(floats).y < 0.3f);
+    TEST_CHECK(w.position(sinks).y < -4.0f);
+    TEST_CHECK(w.position(outside).y < -20.0f);
+}
+
+// Kinematic characters swim at the surface, jump out of it and wade in the shallows; every mode wades; a snapshot replays the same
+TEST_CASE(sim, water_movement) {
+    constexpr f32 kDt = 1.0f / 30.0f;
+    const Vec3 gravity{0.0f, -20.0f, 0.0f};
+    const sim::MoveTuning tuning;
+    const sim::SwimTuning swim;
+    scene::Scene s;
+    scene::Entity& deep = s.add(scene::kTypeWater, "deep"); // x < 20: surface 0, bed -4
+    deep.position = {0.0f, -2.0f, 0.0f};
+    deep.scale = {40.0f, 4.0f, 200.0f};
+    scene::Entity& shallow = s.add(scene::kTypeWater, "shallow"); // around x = 40: 0.5 m on the same bed
+    shallow.position = {40.0f, -3.75f, 0.0f};
+    shallow.scale = {20.0f, 0.5f, 200.0f};
+    const std::vector<sim::WaterVolume> water = sim::readWaterVolumes(s);
+
+    physics::PhysicsWorld w;
+    w.init(64, 1);
+    w.setGravity(gravity);
+    physics::BodyDesc bed;
+    bed.motion = physics::Motion::Static;
+    bed.position = {0.0f, -4.5f, 0.0f};
+    w.createBox({80.0f, 0.5f, 120.0f}, bed);
+    // 0: swimmer (deep), 1: wader (shallow), 2: dry, 3: a Capsule in the shallows
+    const f32 x[4] = {0.0f, 40.0f, 60.0f, 44.0f};
+    sim::Mover movers[4];
+    for (u32 i = 0; i < 4; ++i) {
+        sim::MoverShape shape;
+        shape.position = {x[i], i == 0 ? 2.0f : -3.0f, 0.0f};
+        movers[i] = sim::createMover(w, i == 3 ? sim::MoveMode::Capsule : sim::MoveMode::Kinematic, shape, tuning);
+    }
+    Vec3 p[4], v[4];
+    for (u32 i = 0; i < 4; ++i) sim::senseMover(w, movers[i], tuning, p[i], v[i]);
+    auto depth = [&](u32 i) { return sim::waterDepth(water, p[i] - Vec3{0.0f, movers[i].halfHeight, 0.0f}); };
+    bool jumped = false;
+    auto tick = [&](f32 walk, bool jump) {
+        sim::MoveIntent intent;
+        intent.wish = {0.0f, 0.0f, walk};
+        intent.jump = jump;
+        for (u32 i = 0; i < 4; ++i)
+            jumped |= sim::move(w, movers[i], intent, tuning, 1.0f, gravity, kDt, depth(i), swim) && i == 0;
+        w.step(kDt, 2);
+        for (u32 i = 0; i < 4; ++i) sim::senseMover(w, movers[i], tuning, p[i], v[i]);
+    };
+    for (int t = 0; t < 120; ++t) tick(0.0f, false);
+    const f32 floating = swim.floatAt * 1.8f; // the default shape is 1.8 m tall
+    TEST_CHECK(std::abs(depth(0) - floating) < 0.1f);
+    TEST_CHECK(sim::swimming(movers[0], depth(0)) && movers[0].grounded == 0u);
+    TEST_CHECK(!sim::swimming(movers[1], depth(1)) && depth(1) > 0.3f && movers[1].grounded == 1u);
+    TEST_CHECK(depth(2) == 0.0f);
+
+    for (int t = 0; t < 45; ++t) tick(1.0f, false);
+    TEST_CHECK(std::abs(v[0].z - tuning.speed * swim.speed) < 0.2f);
+    TEST_CHECK(std::abs(v[1].z - tuning.speed * swim.wadeSpeed) < 0.2f);
+    TEST_CHECK(std::abs(v[2].z - tuning.speed) < 0.2f);
+    TEST_CHECK(std::abs(v[3].z - tuning.speed * swim.wadeSpeed) < 0.2f);
+    TEST_CHECK(std::abs(depth(0) - floating) < 0.1f); // still at the surface while swimming
+
+    physics::PhysicsSnapshot snap;
+    w.save(snap);
+    const sim::Mover saved[4] = {movers[0], movers[1], movers[2], movers[3]};
+    const Vec3 savedP[4] = {p[0], p[1], p[2], p[3]};
+    auto jumpRun = [&](f32& highest) {
+        std::vector<u64> hashes;
+        highest = -100.0f;
+        for (int t = 0; t < 45; ++t) {
+            tick(0.0f, t < 2);
+            highest = std::max(highest, p[0].y - movers[0].halfHeight); // the swimmer's feet
+            Hasher h;
+            w.hashState(h);
+            hashes.push_back(h.value);
+        }
+        return hashes;
+    };
+    f32 highest = 0.0f, again = 0.0f;
+    jumped = false;
+    const std::vector<u64> first = jumpRun(highest);
+    TEST_CHECK(jumped && highest > 0.2f); // out of the water: enough to get onto a ledge level with the surface
+    TEST_CHECK(std::abs(depth(0) - floating) < 0.15f); // and back to floating
+    TEST_CHECK(w.restore(snap));
+    for (u32 i = 0; i < 4; ++i) movers[i] = saved[i], p[i] = savedP[i];
+    TEST_CHECK(jumpRun(again) == first && again == highest);
 }
 
 TEST_CASE(sim, navgrid_thin_wall) {

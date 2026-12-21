@@ -3,10 +3,10 @@
 @format module 1
 type engine
 name sim
-version 0.4.0
+version 0.5.0
 engine 0.9
 kind sim
 layer core
-requires physics 0.1 session 0.1
+requires physics 0.3 scene 0.3.20 session 0.1
 tags sim
-summary Simulation tools: Pool, tick events and timers, commands, movement, ragdoll, nav grid, navmesh, tables
+summary Simulation tools: Pool, tick events and timers, commands, movement, ragdoll, water, nav grid, navmesh, tables

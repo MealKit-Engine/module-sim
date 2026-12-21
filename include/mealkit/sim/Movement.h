@@ -43,6 +43,19 @@ MEALKIT_STRUCT(MoveTuning) {
     MEALKIT_FIELD(f32, ragdollCadence, 4.0f, "Ragdoll: gait phase per meter walked (radians/m)");
 };
 
+// Wading and swimming (sim/Water.h). A game that tunes them puts a SwimTuning field in its own tuning and passes it to move(). The levels are
+// parts of the character's height under water, so they fit any size. Wading works in every mode, swimming only in Kinematic (surface only).
+MEALKIT_STRUCT(SwimTuning) {
+    MEALKIT_FIELD(f32, wadeFrom, 0.2f, "Wading from (part of the height under water)|group=Wading");
+    MEALKIT_FIELD(f32, wadeSpeed, 0.7f, "Wading speed factor");
+    MEALKIT_FIELD(f32, swimFrom, 0.65f, "Swimming from (part of the height under water)|group=Swimming");
+    MEALKIT_FIELD(f32, floatAt, 0.75f, "Floating level (part of the height under water, above the swimming level)");
+    MEALKIT_FIELD(f32, speed, 0.6f, "Swimming speed factor");
+    MEALKIT_FIELD(f32, accel, 4.0f, "Swimming acceleration (1/s)");
+    MEALKIT_FIELD(f32, spring, 30.0f, "Pull to the floating level (1/s²)");
+    MEALKIT_FIELD(f32, damping, 6.0f, "Vertical water damping (1/s)");
+};
+
 // What a character wants to do this tick (humans from input, AI from decisions). Not state.
 struct MoveIntent {
     Vec3 wish; // horizontal move direction, length 0..1 (longer is clamped)
@@ -150,28 +163,45 @@ inline Vec3 ragdollUprightVelocity(Quat pelvis, Vec3 wish, f32 rate) {
 }
 
 
+// Whether a character with this much water above its feet swims (also for views: it isn't stored state)
+inline bool swimming(const Mover& m, f32 waterDepth, const SwimTuning& swim = SwimTuning{}) {
+    return m.mode == MoveMode::Kinematic && waterDepth > 0.0f && waterDepth >= swim.swimFrom * m.halfHeight * 2.0f;
+}
+
 // Applies this tick's intent. Returns true when it jumped (for view notifications).
+// waterDepth: meters of water above the feet (sim::waterDepth, sim/Water.h), 0 when dry. A swimmer floats and can jump out from the surface.
 inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& intent, const MoveTuning& t, f32 speedScale,
-                 Vec3 gravity, f32 dt) {
+                 Vec3 gravity, f32 dt, f32 waterDepth = 0.0f, const SwimTuning& swim = SwimTuning{}) {
     Vec3 wish = intent.wish;
     const f32 wishLen2 = lengthSq(wish);
     if (wishLen2 > 1.0f) wish = wish / std::sqrt(wishLen2);
-    const f32 speed = t.speed * speedScale;
+    const f32 height = m.halfHeight * 2.0f;
+    const bool swims = swimming(m, waterDepth, swim);
+    const bool wades = !swims && waterDepth > 0.0f && waterDepth >= swim.wadeFrom * height;
+    const f32 speed = t.speed * speedScale * (swims ? swim.speed : wades ? swim.wadeSpeed : 1.0f);
 
     Vec3 v = moverVelocity(world, m);
-    const f32 accel = std::min(1.0f, (m.grounded ? t.groundAccel : t.airAccel) * dt);
+    const f32 accel = std::min(1.0f, (swims ? swim.accel : m.grounded ? t.groundAccel : t.airAccel) * dt);
     v.x += (wish.x * speed - v.x) * accel;
     v.z += (wish.z * speed - v.z) * accel;
-    const bool jumped = m.grounded && intent.jump && v.y < t.jumpMaxRise;
+    // Swimmers jump from the surface only, floor or not
+    const bool canJump = swims ? waterDepth <= swim.floatAt * height + t.groundProbe : m.grounded != 0;
+    const bool jumped = canJump && intent.jump && v.y < t.jumpMaxRise;
 
     switch (m.mode) {
     case MoveMode::Kinematic: {
-        // Not a rigid body: gravity is ours. On the ground, ride along with what's underfoot.
-        const physics::CharacterGround ground = world.characterGround(m.character);
-        if (ground.supported && v.y <= ground.velocity.y) v.y = ground.velocity.y;
-        else v = v + gravity * dt;
+        if (swims) { // the water carries the weight: a damped pull to the floating level, at most as strong as gravity
+            const f32 limit = std::abs(gravity.y);
+            v.y -= v.y * std::min(1.0f, swim.damping * dt);
+            v.y += std::clamp((waterDepth - swim.floatAt * height) * swim.spring, -limit, limit) * dt;
+        } else {
+            // Not a rigid body: gravity is ours. On the ground, ride along with what's underfoot.
+            const physics::CharacterGround ground = world.characterGround(m.character);
+            if (ground.supported && v.y <= ground.velocity.y) v.y = ground.velocity.y;
+            else v = v + gravity * dt;
+        }
         if (jumped) v.y = t.jumpSpeed;
-        world.moveCharacter(m.character, v, gravity, dt, t.stepUp, t.stickDown);
+        world.moveCharacter(m.character, v, gravity, dt, t.stepUp, swims ? 0.0f : t.stickDown); // swimmers don't snap to the bed
         break;
     }
     case MoveMode::Capsule:

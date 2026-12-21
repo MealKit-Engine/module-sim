@@ -1,0 +1,70 @@
+#pragma once
+
+#include "mealkit/physics/PhysicsWorld.h"
+#include "mealkit/scene/Scene.h"
+
+#include <vector>
+
+// Water in the simulation (docs/CODING_MODEL.md "Water"): the scene's `water` objects, each a box with a flat surface on top.
+// The volumes come from the scene, so they are the same on every peer and aren't state: read them once when a match starts.
+// The visible waves are view only and don't move the surface here.
+//   Bodies:     applyWater() for each dynamic body before PhysicsWorld::step, in the game's body order (Pool slot order).
+//   Characters: waterDepth() at the feet, passed to move() (sim/Movement.h: wading and swimming).
+namespace mealkit::sim {
+
+struct WaterVolume {
+    Vec3 min, max; // max.y = the surface
+    physics::BuoyancyDesc water;
+};
+
+inline constexpr f32 kWaterFloorSlack = 0.1f; // a point this far under a volume's floor still counts (feet resting on a pool bed)
+
+// The water objects of a scene, in scene order (pass a flattened scene, as the game loads it)
+inline std::vector<WaterVolume> readWaterVolumes(const scene::Scene& scene) {
+    std::vector<WaterVolume> volumes;
+    for (const scene::Entity& e : scene.entities) {
+        if (!e.is(scene::kTypeWater)) continue;
+        const scene::Bounds b = scene::areaBounds(e);
+        const scene::WaterFields f = scene::readObject<scene::WaterFields>(e);
+        WaterVolume v;
+        v.min = b.min;
+        v.max = b.max;
+        v.water.buoyancy = f.buoyancy;
+        v.water.linearDrag = f.linearDrag;
+        v.water.angularDrag = f.angularDrag;
+        volumes.push_back(v);
+    }
+    return volumes;
+}
+
+// The volume that acts at a point, above the surface too: of those whose x/z hold it and whose floor is at or below it, the one with the
+// highest floor (the first in scene order on a tie). nullptr when there is none
+inline const WaterVolume* waterAt(const std::vector<WaterVolume>& volumes, Vec3 point) {
+    const WaterVolume* found = nullptr;
+    for (const WaterVolume& v : volumes) {
+        if (point.x < v.min.x || point.x > v.max.x || point.z < v.min.z || point.z > v.max.z) continue;
+        if (point.y < v.min.y - kWaterFloorSlack) continue;
+        if (!found || v.min.y > found->min.y) found = &v;
+    }
+    return found;
+}
+
+// Meters of water above a point, 0 when it is dry
+inline f32 waterDepth(const std::vector<WaterVolume>& volumes, Vec3 point) {
+    const WaterVolume* v = waterAt(volumes, point);
+    return v && point.y < v->max.y ? v->max.y - point.y : 0.0f;
+}
+
+// Buoyancy and drag on one body for this tick, by the volume at its center. liftScale multiplies the volume's buoyancy, for kinds that
+// float higher or sink. Returns true when the body was in the water and awake
+inline bool applyWater(physics::PhysicsWorld& world, const std::vector<WaterVolume>& volumes, physics::BodyId body, f32 dt,
+                       f32 liftScale = 1.0f) {
+    if (volumes.empty()) return false;
+    const WaterVolume* v = waterAt(volumes, world.position(body));
+    if (!v) return false;
+    physics::BuoyancyDesc water = v->water;
+    water.buoyancy *= liftScale;
+    return world.applyBuoyancy(body, v->max.y, water, dt);
+}
+
+} // namespace mealkit::sim
