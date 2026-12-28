@@ -60,6 +60,11 @@ MEALKIT_STRUCT(SwimTuning) {
 struct MoveIntent {
     Vec3 wish; // horizontal move direction, length 0..1 (longer is clamped)
     bool jump = false;
+    // Driven: this tick's velocity is given instead of steered toward wish (a clip's root motion, asset/RootMotion.h). The mover still collides,
+    // climbs steps and falls; wish only turns a Ragdoll, jump is ignored. A knocked down Ragdoll isn't driven
+    bool driven = false;
+    bool driveVertical = false; // drive.y too, instead of gravity, buoyancy and the hover spring (exact in Kinematic, close in the others)
+    Vec3 drive;                 // m/s, world space
 };
 
 struct MoverShape {
@@ -189,15 +194,23 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
         target.x += flow.x * drift;
         target.z += flow.z * drift;
     }
-    v.x += (target.x - v.x) * accel;
-    v.z += (target.z - v.z) * accel;
+    if (intent.driven) {
+        v.x = intent.drive.x;
+        v.z = intent.drive.z;
+    } else {
+        v.x += (target.x - v.x) * accel;
+        v.z += (target.z - v.z) * accel;
+    }
+    const bool lifted = intent.driven && intent.driveVertical;
     // Swimmers jump from the surface only, floor or not
     const bool canJump = swims ? waterDepth <= swim.floatAt * height + t.groundProbe : m.grounded != 0;
-    const bool jumped = canJump && intent.jump && v.y < t.jumpMaxRise;
+    const bool jumped = canJump && intent.jump && !intent.driven && v.y < t.jumpMaxRise;
 
     switch (m.mode) {
     case MoveMode::Kinematic: {
-        if (swims) { // the water carries the weight: a damped pull to the floating level, at most as strong as gravity
+        if (lifted) {
+            v.y = intent.drive.y;
+        } else if (swims) { // the water carries the weight: a damped pull to the floating level, at most as strong as gravity
             const f32 limit = std::abs(gravity.y);
             v.y -= v.y * std::min(1.0f, swim.damping * dt);
             v.y += std::clamp((waterDepth - swim.floatAt * height) * swim.spring, -limit, limit) * dt;
@@ -208,11 +221,12 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
             else v = v + gravity * dt;
         }
         if (jumped) v.y = t.jumpSpeed;
-        world.moveCharacter(m.character, v, gravity, dt, t.stepUp, swims ? 0.0f : t.stickDown); // swimmers don't snap to the bed
+        world.moveCharacter(m.character, v, gravity, dt, t.stepUp, swims || (lifted && v.y > 0.0f) ? 0.0f : t.stickDown); // swimmers don't snap to the bed
         break;
     }
     case MoveMode::Capsule:
         if (jumped) v.y = t.jumpSpeed;
+        else if (lifted) v.y = intent.drive.y - gravity.y * dt; // the step takes gravity off again
         world.setLinearVelocity(m.body, v);
         break;
     case MoveMode::Floating:
@@ -230,6 +244,7 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
             }
         }
         if (jumped) v.y = t.jumpSpeed;
+        else if (lifted) v.y = intent.drive.y - gravity.y * dt; // the step takes gravity off again
         else if (m.groundGap >= 0.0f) // ground within reach: spring toward the hover gap, damped (cancels gravity at rest)
             v.y += ((t.floatHeight - m.groundGap) * t.floatSpring - v.y * t.floatDamping - gravity.y) * dt;
         world.setLinearVelocity(m.body, v);
@@ -242,6 +257,7 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
             return false;
         }
         if (jumped) v.y = t.jumpSpeed;
+        else if (lifted) v.y = intent.drive.y - gravity.y * dt; // the step takes gravity off again
         else if (m.groundGap > -1.0f) // ground in reach (lying down too: the spring gets it back up)
             v.y += ((t.ragdollHover - m.groundGap) * t.floatSpring - v.y * t.floatDamping - gravity.y) * dt;
         world.setLinearVelocity(m.body, v);
