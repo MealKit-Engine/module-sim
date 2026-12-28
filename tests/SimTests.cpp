@@ -206,6 +206,58 @@ TEST_CASE(sim, movement_modes) {
     TEST_CHECK(run(b, 35, 60) == first);
 }
 
+// Driven movement (root motion): every mode goes at exactly the given velocity, a wall still stops it, jump is ignored, and driveVertical lifts
+// it off the ground. Without `driven` the other new fields change nothing
+TEST_CASE(sim, driven_movement) {
+    const sim::MoveTuning tuning;
+    const Vec3 gravity{0.0f, -20.0f, 0.0f};
+    const f32 dt = 1.0f / 30.0f;
+    for (u32 mode = 0; mode < 4; ++mode) {
+        physics::PhysicsWorld w;
+        w.init(256, 1);
+        w.setGravity(gravity);
+        physics::BodyDesc ground;
+        ground.motion = physics::Motion::Static;
+        ground.position = {0.0f, -0.5f, 0.0f};
+        w.createBox({30.0f, 0.5f, 30.0f}, ground);
+        ground.position = {0.0f, 1.5f, 5.0f}; // wall from z 4.5
+        w.createBox({30.0f, 1.5f, 0.5f}, ground);
+        sim::MoverShape shape;
+        shape.position = {0.0f, 1.0f, 0.0f};
+        shape.group = 1;
+        sim::Mover m = sim::createMover(w, static_cast<sim::MoveMode>(mode), shape, tuning);
+        Vec3 p, v;
+        const auto run = [&](int ticks, const sim::MoveIntent& intent) {
+            bool jumped = false;
+            for (int t = 0; t < ticks; ++t) {
+                jumped = sim::move(w, m, intent, tuning, 1.0f, gravity, dt) || jumped;
+                w.step(dt, 2);
+                sim::senseMover(w, m, tuning, p, v);
+            }
+            return jumped;
+        };
+        sim::MoveIntent stand;
+        stand.drive = {9.0f, 9.0f, 9.0f}; // ignored: not driven
+        run(40, stand);
+        const Vec3 from = p;
+        TEST_CHECK(std::fabs(from.x) < 0.2f && std::fabs(from.z) < 0.2f && m.grounded == 1u);
+        sim::MoveIntent drive;
+        drive.driven = true;
+        drive.drive = {0.0f, 50.0f, 3.0f}; // y is ignored without driveVertical
+        drive.jump = true;
+        TEST_CHECK(!run(30, drive));
+        const f32 slack = mode == static_cast<u32>(sim::MoveMode::Ragdoll) ? 0.4f : 0.02f; // its limbs pull on the pelvis
+        TEST_CHECK(std::fabs(p.z - from.z - 3.0f) < slack && std::fabs(p.y - from.y) < 0.15f); // 1 s at 3 m/s, from the first tick on
+        run(60, drive);
+        TEST_CHECK(p.z < 4.5f); // stopped by the wall
+        drive.driveVertical = true;
+        drive.drive = {0.0f, 2.0f, 0.0f};
+        const f32 floorY = p.y;
+        run(15, drive);
+        TEST_CHECK(p.y > floorY + 0.5f && p.y < floorY + 1.2f && m.grounded == 0u);
+    }
+}
+
 // Active ragdoll: 4 ragdolls stand up, walk, get knocked down and get up again; a snapshot as bytes (with a ragdoll
 // created and destroyed after it, which reorders joints) restores the same per-tick hashes, and thread count doesn't matter
 TEST_CASE(sim, ragdoll_movement) {
