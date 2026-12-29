@@ -258,6 +258,60 @@ TEST_CASE(sim, driven_movement) {
     }
 }
 
+// Moving platforms: every mode is carried up, over a corner and along, stays on when the platform stops or sinks, walks on it and jumps off it
+TEST_CASE(sim, platform_riding) {
+    const sim::MoveTuning tuning;
+    const Vec3 gravity{0.0f, -20.0f, 0.0f};
+    const f32 dt = 1.0f / 30.0f;
+    for (u32 mode = 0; mode < 4; ++mode) {
+        physics::PhysicsWorld w;
+        w.init(256, 1);
+        w.setGravity(gravity);
+        physics::BodyDesc desc;
+        desc.motion = physics::Motion::Static;
+        desc.position = {0.0f, -10.0f, 0.0f};
+        w.createBox({30.0f, 0.5f, 30.0f}, desc);
+        desc.motion = physics::Motion::Kinematic;
+        desc.position = {0.0f, -0.25f, 0.0f};
+        const physics::BodyId platform = w.createBox({2.0f, 0.25f, 2.0f}, desc);
+        sim::MoverShape shape;
+        shape.position = {0.0f, 1.0f, 0.0f};
+        shape.group = 1;
+        sim::Mover m = sim::createMover(w, static_cast<sim::MoveMode>(mode), shape, tuning);
+        Vec3 p, v;
+        const auto run = [&](int ticks, Vec3 velocity, Vec3 wish = {}, bool jump = false) {
+            int off = 0;
+            for (int t = 0; t < ticks; ++t) {
+                w.setLinearVelocity(platform, velocity);
+                sim::MoveIntent intent;
+                intent.wish = wish;
+                intent.jump = jump && t == 0;
+                intent.rides = sim::standsOn(w, m, tuning, &platform, 1, intent.ride);
+                off += intent.rides ? 0 : 1;
+                sim::move(w, m, intent, tuning, 1.0f, gravity, dt);
+                w.step(dt, 2);
+                sim::senseMover(w, m, tuning, p, v);
+            }
+            return off;
+        };
+        const auto above = [&] { return p - w.position(platform); };
+        const auto carried = [&](int off) {
+            const Vec3 at = above();
+            return off == 0 && std::fabs(at.x) < 0.35f && std::fabs(at.z) < 0.35f && at.y > 0.9f && at.y < 1.6f;
+        };
+        run(40, {});
+        TEST_CHECK(m.grounded == 1u);
+        TEST_CHECK(carried(run(45, {0.0f, 3.0f, 0.0f})));  // up
+        TEST_CHECK(carried(run(45, {3.0f, 0.5f, 0.0f})));  // along: no slipping off, no hop at the corner
+        TEST_CHECK(carried(run(30, {})));                  // stops
+        TEST_CHECK(carried(run(45, {-1.0f, -3.0f, 0.0f}))); // down
+        run(10, {2.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.2f});   // walks across while carried
+        TEST_CHECK(above().z > 0.05f && std::fabs(above().x) < 0.5f);
+        run(4, {2.0f, 1.0f, 0.0f}, {}, true);
+        TEST_CHECK(above().y > 1.5f); // jumped off
+    }
+}
+
 // Active ragdoll: 4 ragdolls stand up, walk, get knocked down and get up again; a snapshot as bytes (with a ragdoll
 // created and destroyed after it, which reorders joints) restores the same per-tick hashes, and thread count doesn't matter
 TEST_CASE(sim, ragdoll_movement) {

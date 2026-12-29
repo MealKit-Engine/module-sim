@@ -65,6 +65,9 @@ struct MoveIntent {
     bool driven = false;
     bool driveVertical = false; // drive.y too, instead of gravity, buoyancy and the hover spring (exact in Kinematic, close in the others)
     Vec3 drive;                 // m/s, world space
+    // On a moving platform (standsOn): movement is meant relative to it, so the character is carried along and jumps with it
+    bool rides = false;
+    Vec3 ride; // the platform's velocity (m/s, world space)
 };
 
 struct MoverShape {
@@ -168,6 +171,27 @@ inline Vec3 ragdollUprightVelocity(Quat pelvis, Vec3 wish, f32 rate) {
 }
 
 
+// Whether the character stands on one of the game's moving platforms (kinematic bodies the game gives a velocity each tick); then
+// `velocity` is that body's. Set the platforms' velocities first, then pass the answer to move() as intent.rides and intent.ride.
+inline bool standsOn(const physics::PhysicsWorld& world, const Mover& m, const MoveTuning& t, const physics::BodyId* platforms, u32 count, Vec3& velocity) {
+    const bool kinematic = m.mode == MoveMode::Kinematic, ragdoll = m.mode == MoveMode::Ragdoll;
+    const bool hovers = ragdoll || m.mode == MoveMode::Floating; // held up by a spring, which reaches further than `grounded`
+    if (count == 0 || !(hovers ? m.groundGap > -1.0f : m.grounded != 0)) return false;
+    const Vec3 from = kinematic ? world.characterPosition(m.character) : world.position(m.body);
+    // As far down as senseMover looks for the ground
+    const f32 reach = ragdoll ? ragdollPelvisHeight(m.ragdoll) + t.groundProbe + t.ragdollHover * 2.0f + m.halfHeight * 0.5f
+                              : m.halfHeight + t.groundProbe + (m.mode == MoveMode::Floating ? t.floatHeight * 2.0f : 0.0f);
+    physics::RayHit hit;
+    const physics::BodyId self = kinematic ? world.characterBody(m.character) : m.body;
+    if (!(ragdoll ? world.castRay(from, {0.0f, -reach, 0.0f}, hit, self, m.ragdoll.group) : world.castRay(from, {0.0f, -reach, 0.0f}, hit, self))) return false;
+    for (u32 i = 0; i < count; ++i) {
+        if (platforms[i] != hit.body) continue;
+        velocity = world.linearVelocity(hit.body);
+        return true;
+    }
+    return false;
+}
+
 // Whether a character with this much water above its feet swims (also for views: it isn't stored state)
 inline bool swimming(const Mover& m, f32 waterDepth, const SwimTuning& swim = SwimTuning{}) {
     return m.mode == MoveMode::Kinematic && waterDepth > 0.0f && waterDepth >= swim.swimFrom * m.halfHeight * 2.0f;
@@ -187,6 +211,8 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
     const f32 speed = t.speed * speedScale * (swims ? swim.speed : wades ? swim.wadeSpeed : 1.0f);
 
     Vec3 v = moverVelocity(world, m);
+    const bool rides = intent.rides && !swims; // without it everything below computes exactly what it did before
+    if (rides) v = v - intent.ride;
     const f32 accel = std::min(1.0f, (swims ? swim.accel : m.grounded ? t.groundAccel : t.airAccel) * dt);
     Vec3 target = wish * speed;
     if ((swims || wades) && (flow.x != 0.0f || flow.z != 0.0f)) { // only then: still water computes exactly what it did before
@@ -201,10 +227,16 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
         v.x += (target.x - v.x) * accel;
         v.z += (target.z - v.z) * accel;
     }
+    const f32 rise = v.y; // relative to the platform
+    if (rides) v = v + intent.ride;
     const bool lifted = intent.driven && intent.driveVertical;
     // Swimmers jump from the surface only, floor or not
     const bool canJump = swims ? waterDepth <= swim.floatAt * height + t.groundProbe : m.grounded != 0;
-    const bool jumped = canJump && intent.jump && !intent.driven && v.y < t.jumpMaxRise;
+    const bool jumped = canJump && intent.jump && !intent.driven && rise < t.jumpMaxRise;
+    const f32 lift = rides ? intent.ride.y : 0.0f;
+    const f32 jumpSpeed = rides && lift > 0.0f ? t.jumpSpeed + lift : t.jumpSpeed;
+    // Stays on a platform that slows down, stops or sinks, unless it just jumped off
+    const bool sticks = rides && !jumped && !lifted && rise < t.jumpSpeed * 0.5f; // const-ok: half a jump is a jump
 
     switch (m.mode) {
     case MoveMode::Kinematic: {
@@ -220,13 +252,15 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
             if (ground.supported && v.y <= ground.velocity.y) v.y = ground.velocity.y;
             else v = v + gravity * dt;
         }
-        if (jumped) v.y = t.jumpSpeed;
+        if (sticks) v.y = lift;
+        if (jumped) v.y = jumpSpeed;
         world.moveCharacter(m.character, v, gravity, dt, t.stepUp, swims || (lifted && v.y > 0.0f) ? 0.0f : t.stickDown); // swimmers don't snap to the bed
         break;
     }
     case MoveMode::Capsule:
-        if (jumped) v.y = t.jumpSpeed;
+        if (jumped) v.y = jumpSpeed;
         else if (lifted) v.y = intent.drive.y - gravity.y * dt; // the step takes gravity off again
+        else if (sticks) v.y = lift;
         world.setLinearVelocity(m.body, v);
         break;
     case MoveMode::Floating:
@@ -243,10 +277,10 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
                 }
             }
         }
-        if (jumped) v.y = t.jumpSpeed;
+        if (jumped) v.y = jumpSpeed;
         else if (lifted) v.y = intent.drive.y - gravity.y * dt; // the step takes gravity off again
         else if (m.groundGap >= 0.0f) // ground within reach: spring toward the hover gap, damped (cancels gravity at rest)
-            v.y += ((t.floatHeight - m.groundGap) * t.floatSpring - v.y * t.floatDamping - gravity.y) * dt;
+            v.y += ((t.floatHeight - m.groundGap) * t.floatSpring - (v.y - lift) * t.floatDamping - gravity.y) * dt;
         world.setLinearVelocity(m.body, v);
         break;
     case MoveMode::Ragdoll: {
@@ -256,16 +290,22 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
             driveRagdoll(world, r, RagdollPose{}, t.ragdollTorque * t.ragdollLimp);
             return false;
         }
-        if (jumped) v.y = t.jumpSpeed;
+        if (jumped) v.y = jumpSpeed;
         else if (lifted) v.y = intent.drive.y - gravity.y * dt; // the step takes gravity off again
         else if (m.groundGap > -1.0f) // ground in reach (lying down too: the spring gets it back up)
-            v.y += ((t.ragdollHover - m.groundGap) * t.floatSpring - v.y * t.floatDamping - gravity.y) * dt;
+            v.y += ((t.ragdollHover - m.groundGap) * t.floatSpring - (v.y - lift) * t.floatDamping - gravity.y) * dt;
         world.setLinearVelocity(m.body, v);
         // The rest of the body: weightless while held up (the pelvis spring carries it), and it jumps along
-        const Vec3 lift = jumped ? Vec3{0.0f, t.jumpSpeed, 0.0f} : m.groundGap > -1.0f ? gravity * -dt : Vec3{};
-        for (u32 i = 1; i < kRagdollParts; ++i) world.addLinearVelocity(r.parts[i], lift);
+        const Vec3 limbs = jumped ? Vec3{0.0f, jumpSpeed, 0.0f} : m.groundGap > -1.0f ? gravity * -dt : Vec3{};
+        for (u32 i = 1; i < kRagdollParts; ++i) world.addLinearVelocity(r.parts[i], limbs);
+        if (rides) // and rides along, or it would drag the pelvis off
+            for (u32 i = 1; i < kRagdollParts; ++i) {
+                const Vec3 behind = intent.ride - world.linearVelocity(r.parts[i]);
+                world.addLinearVelocity(r.parts[i], Vec3{behind.x, 0.0f, behind.z} * accel);
+            }
         world.setAngularVelocity(m.body, ragdollUprightVelocity(world.rotation(m.body), wish, t.ragdollUpright));
-        const f32 moving = std::sqrt(v.x * v.x + v.z * v.z);
+        const Vec3 along = rides ? v - intent.ride : v;
+        const f32 moving = std::sqrt(along.x * along.x + along.z * along.z);
         r.phase += moving * dt * t.ragdollCadence;
         if (r.phase > kDetPi) r.phase -= 2.0f * kDetPi; // keep it in -pi..pi
         const f32 amount = m.grounded && speed > 0.0f ? std::min(1.0f, moving / speed) : 0.0f;
