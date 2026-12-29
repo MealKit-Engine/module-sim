@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mealkit/physics/PhysicsWorld.h"
+#include "mealkit/sim/Movement.h"
 #include "mealkit/scene/Scene.h"
 
 #include <vector>
@@ -9,7 +10,7 @@
 // The volumes come from the scene, so they are the same on every peer and aren't state: read them once when a match starts.
 // The visible waves are view only and don't move the surface here.
 //   Bodies:     applyWater() for each dynamic body before PhysicsWorld::step, in the game's body order (Pool slot order).
-//   Characters: waterDepth() at the feet, passed to move() (sim/Movement.h: wading and swimming).
+//   Characters: waterDepth() at the feet, passed to move() (sim/Movement.h: wading, swimming, diving), then floatRagdoll() for knocked down ones.
 namespace mealkit::sim {
 
 struct WaterVolume {
@@ -72,6 +73,20 @@ inline bool applyWater(physics::PhysicsWorld& world, const std::vector<WaterVolu
     physics::BuoyancyDesc water = v->water;
     water.buoyancy *= liftScale;
     return world.applyBuoyancy(body, v->max.y, water, dt);
+}
+
+// Every part of a ragdoll by itself, so it floats lying in the water: for bodies nobody moves any more. Returns how many parts were in the water
+inline u32 applyWater(physics::PhysicsWorld& world, const std::vector<WaterVolume>& volumes, const Ragdoll& r, f32 dt, f32 liftScale = 1.0f) {
+    u32 wet = 0;
+    for (u32 i = 0; i < kRagdollParts; ++i) wet += applyWater(world, volumes, r.parts[i], dt, liftScale) ? 1u : 0u;
+    return wet;
+}
+
+// Call after move() for every Mover: a ragdoll that is knocked down floats and drifts with the current until it gets up. The others need nothing,
+// move() holds them up. Returns true when it was in the water
+inline bool floatRagdoll(physics::PhysicsWorld& world, const std::vector<WaterVolume>& volumes, const Mover& m, f32 dt, f32 liftScale = 1.0f) {
+    if (volumes.empty() || m.mode != MoveMode::Ragdoll || m.ragdoll.limpTicks == 0) return false;
+    return applyWater(world, volumes, m.ragdoll, dt, liftScale) > 0;
 }
 
 } // namespace mealkit::sim

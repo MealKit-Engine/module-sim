@@ -44,7 +44,7 @@ MEALKIT_STRUCT(MoveTuning) {
 };
 
 // Wading and swimming (sim/Water.h). A game that tunes them puts a SwimTuning field in its own tuning and passes it to move(). The levels are
-// parts of the character's height under water, so they fit any size. Wading works in every mode, swimming only in Kinematic (surface only).
+// parts of the character's height under water, so they fit any size. Wading works in every mode, swimming and diving in Kinematic and Ragdoll.
 MEALKIT_STRUCT(SwimTuning) {
     MEALKIT_FIELD(f32, wadeFrom, 0.2f, "Wading from (part of the height under water)|group=Wading");
     MEALKIT_FIELD(f32, wadeSpeed, 0.7f, "Wading speed factor");
@@ -54,12 +54,16 @@ MEALKIT_STRUCT(SwimTuning) {
     MEALKIT_FIELD(f32, accel, 4.0f, "Swimming acceleration (1/s)");
     MEALKIT_FIELD(f32, spring, 30.0f, "Pull to the floating level (1/s²)");
     MEALKIT_FIELD(f32, damping, 6.0f, "Vertical water damping (1/s)");
+    MEALKIT_FIELD(f32, diveSpeed, 3.0f, "Speed down and up while diving (m/s)");
+    MEALKIT_FIELD(f32, ragdollKick, 5.0f, "Ragdoll: swimming strokes (radians/s)");
+    MEALKIT_FIELD(f32, ragdollLean, 60.0f, "Ragdoll: leans forward while swimming at full speed (degrees)");
 };
 
 // What a character wants to do this tick (humans from input, AI from decisions). Not state.
 struct MoveIntent {
     Vec3 wish; // horizontal move direction, length 0..1 (longer is clamped)
     bool jump = false;
+    f32 dive = 0.0f; // swimmers: 1 = down, -1 = up at SwimTuning::diveSpeed. 0 = the water lifts the character back to the surface
     // Driven: this tick's velocity is given instead of steered toward wish (a clip's root motion, asset/RootMotion.h). The mover still collides,
     // climbs steps and falls; wish only turns a Ragdoll, jump is ignored. A knocked down Ragdoll isn't driven
     bool driven = false;
@@ -157,15 +161,17 @@ inline void knockRagdoll(physics::PhysicsWorld& world, Mover& m, u32 ticks, Vec3
     addRagdollVelocity(world, m.ragdoll, delta);
 }
 
-// Ragdoll pelvis: angular velocity that turns it upright and toward yaw (arithmetic only: quaternion error × rate)
-inline Vec3 ragdollUprightVelocity(Quat pelvis, Vec3 wish, f32 rate) {
+// Ragdoll pelvis: angular velocity that turns it upright and toward yaw (arithmetic only: quaternion error × rate). lean: forward (radians)
+inline Vec3 ragdollUprightVelocity(Quat pelvis, Vec3 wish, f32 rate, f32 lean = 0.0f) {
     f32 yaw;
     if (lengthSq(wish) > 1e-4f) yaw = detAtan2(wish.x, wish.z); // const-ok: no direction below this
     else {
         const Vec3 forward = rotate(pelvis, {0.0f, 0.0f, 1.0f});
         yaw = detAtan2(forward.x, forward.z);
     }
-    Quat error = detYawQuat(yaw) * Quat{-pelvis.x, -pelvis.y, -pelvis.z, pelvis.w};
+    Quat goal = detYawQuat(yaw);
+    if (lean != 0.0f) goal = goal * detQuatFromAxisAngle({1.0f, 0.0f, 0.0f}, lean);
+    Quat error = goal * Quat{-pelvis.x, -pelvis.y, -pelvis.z, pelvis.w};
     if (error.w < 0.0f) error = {-error.x, -error.y, -error.z, -error.w};
     return Vec3{error.x, error.y, error.z} * (2.0f * rate);
 }
@@ -194,8 +200,10 @@ inline bool standsOn(const physics::PhysicsWorld& world, const Mover& m, const M
 
 // Whether a character with this much water above its feet swims (also for views: it isn't stored state)
 inline bool swimming(const Mover& m, f32 waterDepth, const SwimTuning& swim = SwimTuning{}) {
-    return m.mode == MoveMode::Kinematic && waterDepth > 0.0f && waterDepth >= swim.swimFrom * m.halfHeight * 2.0f;
+    return (m.mode == MoveMode::Kinematic || m.mode == MoveMode::Ragdoll) && waterDepth > 0.0f && waterDepth >= swim.swimFrom * m.halfHeight * 2.0f;
 }
+// Whether the water is over its head: a game counts the air from here (a TickTimer), and the view muffles its sound
+inline bool underwater(const Mover& m, f32 waterDepth) { return waterDepth > m.halfHeight * 2.0f; }
 
 // Applies this tick's intent. Returns true when it jumped (for view notifications).
 // waterDepth: meters of water above the feet (sim::waterDepth, sim/Water.h), 0 when dry. A swimmer floats and can jump out from the surface.
@@ -238,14 +246,23 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
     // Stays on a platform that slows down, stops or sinks, unless it just jumped off
     const bool sticks = rides && !jumped && !lifted && rise < t.jumpSpeed * 0.5f; // const-ok: half a jump is a jump
 
+    // Swimmers: the water carries the weight. A dive moves up or down at its own speed, otherwise a damped pull to the floating level, at most as
+    // strong as gravity. Going up ends at the surface
+    const auto swimRise = [&](f32 rising) {
+        const f32 above = waterDepth - swim.floatAt * height; // how far below the floating level
+        const f32 dive = std::clamp(intent.dive, -1.0f, 1.0f);
+        if (dive > 0.0f || (dive < 0.0f && above > swim.diveSpeed * dt * 2.0f)) return rising + ((dive > 0.0f && m.grounded ? 0.0f : -dive * swim.diveSpeed) - rising) * accel; // the bed ends a dive
+        const f32 limit = std::abs(gravity.y);
+        rising -= rising * std::min(1.0f, swim.damping * dt);
+        return rising + std::clamp(above * swim.spring, -limit, limit) * dt;
+    };
+
     switch (m.mode) {
     case MoveMode::Kinematic: {
         if (lifted) {
             v.y = intent.drive.y;
-        } else if (swims) { // the water carries the weight: a damped pull to the floating level, at most as strong as gravity
-            const f32 limit = std::abs(gravity.y);
-            v.y -= v.y * std::min(1.0f, swim.damping * dt);
-            v.y += std::clamp((waterDepth - swim.floatAt * height) * swim.spring, -limit, limit) * dt;
+        } else if (swims) {
+            v.y = swimRise(v.y);
         } else {
             // Not a rigid body: gravity is ours. On the ground, ride along with what's underfoot.
             const physics::CharacterGround ground = world.characterGround(m.character);
@@ -285,24 +302,37 @@ inline bool move(physics::PhysicsWorld& world, Mover& m, const MoveIntent& inten
         break;
     case MoveMode::Ragdoll: {
         Ragdoll& r = m.ragdoll;
-        if (r.limpTicks > 0) { // knocked down: physics only, no jumping
+        if (r.limpTicks > 0) { // knocked down: physics only, no jumping. floatRagdoll (sim/Water.h) lets it float
             --r.limpTicks;
             driveRagdoll(world, r, RagdollPose{}, t.ragdollTorque * t.ragdollLimp);
             return false;
         }
         if (jumped) v.y = jumpSpeed;
         else if (lifted) v.y = intent.drive.y - gravity.y * dt; // the step takes gravity off again
+        else if (swims) v.y = swimRise(v.y) - gravity.y * dt;
         else if (m.groundGap > -1.0f) // ground in reach (lying down too: the spring gets it back up)
             v.y += ((t.ragdollHover - m.groundGap) * t.floatSpring - (v.y - lift) * t.floatDamping - gravity.y) * dt;
         world.setLinearVelocity(m.body, v);
         // The rest of the body: weightless while held up (the pelvis spring carries it), and it jumps along
-        const Vec3 limbs = jumped ? Vec3{0.0f, jumpSpeed, 0.0f} : m.groundGap > -1.0f ? gravity * -dt : Vec3{};
+        const Vec3 limbs = jumped ? Vec3{0.0f, jumpSpeed, 0.0f} : swims || m.groundGap > -1.0f ? gravity * -dt : Vec3{};
         for (u32 i = 1; i < kRagdollParts; ++i) world.addLinearVelocity(r.parts[i], limbs);
         if (rides) // and rides along, or it would drag the pelvis off
             for (u32 i = 1; i < kRagdollParts; ++i) {
                 const Vec3 behind = intent.ride - world.linearVelocity(r.parts[i]);
                 world.addLinearVelocity(r.parts[i], Vec3{behind.x, 0.0f, behind.z} * accel);
             }
+        if (swims) // the water carries every part with the pelvis, or the limbs would hold it back
+            for (u32 i = 1; i < kRagdollParts; ++i) world.addLinearVelocity(r.parts[i], (v - world.linearVelocity(r.parts[i])) * 0.5f);
+        if (swims) { // strokes all the time, wider while it moves, lying forward the faster it is
+            const f32 through = std::sqrt((v.x - flow.x) * (v.x - flow.x) + (v.z - flow.z) * (v.z - flow.z));
+            const f32 amount = speed > 0.0f ? std::min(1.0f, through / speed) : 0.0f;
+            const f32 lean = swim.ragdollLean * amount * (kDetPi / 180.0f); // const-ok: degrees → radians
+            world.setAngularVelocity(m.body, ragdollUprightVelocity(world.rotation(m.body), wish, t.ragdollUpright, lean));
+            r.phase += swim.ragdollKick * (0.5f + 0.5f * amount) * dt;
+            if (r.phase > kDetPi) r.phase -= 2.0f * kDetPi; // keep it in -pi..pi
+            driveRagdoll(world, r, ragdollSwim(r.phase, amount), t.ragdollTorque);
+            break;
+        }
         world.setAngularVelocity(m.body, ragdollUprightVelocity(world.rotation(m.body), wish, t.ragdollUpright));
         const Vec3 along = rides ? v - intent.ride : v;
         const f32 moving = std::sqrt(along.x * along.x + along.z * along.z);
