@@ -154,6 +154,26 @@ inline RagdollPose ragdollGait(f32 phase, f32 amount, f32 stride) {
     return p;
 }
 
+// Swimming strokes: arms reach up and sweep down in turn, legs kick twice as fast with a small swing.
+// amount 0 (treading water: arms out to the sides, slow legs) .. 1 (full speed)
+inline RagdollPose ragdollSwim(f32 phase, f32 amount) {
+    RagdollPose p;
+    const Vec3 side{1.0f, 0.0f, 0.0f}, front{0.0f, 0.0f, 1.0f};
+    const f32 kick = detSin(phase * 2.0f) * 0.35f; // const-ok: a small flutter
+    const f32 left = detSin(phase), right = -left;
+    const f32 out = 0.9f * (1.0f - amount); // const-ok: arms spread while it stays in place
+    auto at = [](RagdollPart part) { return static_cast<u32>(part) - 1; };
+    p.joints[at(RagdollPart::ThighL)] = detQuatFromAxisAngle(side, -kick);
+    p.joints[at(RagdollPart::ThighR)] = detQuatFromAxisAngle(side, kick);
+    p.joints[at(RagdollPart::ShinL)] = detQuatFromAxisAngle(side, 0.25f + kick * 0.5f); // const-ok: loose knees
+    p.joints[at(RagdollPart::ShinR)] = detQuatFromAxisAngle(side, 0.25f - kick * 0.5f); // const-ok
+    p.joints[at(RagdollPart::UpperArmL)] = detQuatFromAxisAngle(front, out) * detQuatFromAxisAngle(side, -(0.7f + 0.7f * left) * (0.3f + 0.7f * amount)); // const-ok: reach
+    p.joints[at(RagdollPart::UpperArmR)] = detQuatFromAxisAngle(front, -out) * detQuatFromAxisAngle(side, -(0.7f + 0.7f * right) * (0.3f + 0.7f * amount)); // const-ok
+    p.joints[at(RagdollPart::LowerArmL)] = detQuatFromAxisAngle(side, -0.4f); // const-ok: elbows slightly bent
+    p.joints[at(RagdollPart::LowerArmR)] = detQuatFromAxisAngle(side, -0.4f); // const-ok
+    return p;
+}
+
 // After the physics step: part transforms for the view
 inline void senseRagdoll(const physics::PhysicsWorld& world, Ragdoll& r) {
     for (u32 i = 0; i < kRagdollParts; ++i) {

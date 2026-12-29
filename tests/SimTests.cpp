@@ -25,6 +25,7 @@
 #include "mealkit/platform/Input.h"
 #include "mealkit/platform/Pack.h"
 #include "mealkit/platform/Paths.h"
+#include "mealkit/sim/Fracture.h"
 #include "mealkit/sim/Commands.h"
 #include "mealkit/sim/Movement.h"
 #include "mealkit/sim/NavGrid.h"
@@ -763,6 +764,185 @@ TEST_CASE(sim, navmesh_height_and_levels) {
     Vec3 out[4];
     u32 n = 0;
     TEST_CHECK(sim::findNavPath(levels, search, {1.0f, 0.0f, 1.0f}, {1.0f, 3.0f, 1.0f}, out, 4, n) == sim::PathResult::None && n == 0);
+}
+
+
+// Diving: down to the bed and up again at the tuned speed, back to the surface by itself; a ragdoll swims, dives and floats when it is limp
+TEST_CASE(sim, water_diving) {
+    constexpr f32 kDt = 1.0f / 30.0f;
+    const Vec3 gravity{0.0f, -20.0f, 0.0f};
+    const sim::MoveTuning tuning;
+    const sim::SwimTuning swim;
+    scene::Scene s;
+    scene::Entity& deep = s.add(scene::kTypeWater, "deep"); // surface 0, bed -8
+    deep.position = {0.0f, -4.0f, 0.0f};
+    deep.scale = {60.0f, 8.0f, 200.0f};
+    const std::vector<sim::WaterVolume> water = sim::readWaterVolumes(s);
+    struct Run {
+        physics::PhysicsWorld w;
+        sim::Mover movers[2]; // Kinematic, Ragdoll
+        Vec3 p[2], v[2];
+    };
+    auto build = [&](Run& r, u32 threads) {
+        r.w.init(128, threads);
+        r.w.setGravity(gravity);
+        physics::BodyDesc bed;
+        bed.motion = physics::Motion::Static;
+        bed.position = {0.0f, -8.5f, 0.0f};
+        r.w.createBox({60.0f, 0.5f, 120.0f}, bed);
+        for (u32 i = 0; i < 2; ++i) {
+            sim::MoverShape shape;
+            shape.position = {static_cast<f32>(i) * 4.0f, 0.5f, 0.0f};
+            shape.group = i + 1;
+            r.movers[i] = sim::createMover(r.w, i == 0 ? sim::MoveMode::Kinematic : sim::MoveMode::Ragdoll, shape, tuning);
+            sim::senseMover(r.w, r.movers[i], tuning, r.p[i], r.v[i]);
+        }
+    };
+    auto depth = [&](const Run& r, u32 i) { return sim::waterDepth(water, r.p[i] - Vec3{0.0f, r.movers[i].halfHeight, 0.0f}); };
+    auto tick = [&](Run& r, f32 dive, f32 walk) {
+        sim::MoveIntent intent;
+        intent.wish = {0.0f, 0.0f, walk};
+        intent.dive = dive;
+        for (u32 i = 0; i < 2; ++i) {
+            sim::move(r.w, r.movers[i], intent, tuning, 1.0f, gravity, kDt, depth(r, i), swim);
+            sim::floatRagdoll(r.w, water, r.movers[i], kDt);
+        }
+        r.w.step(kDt, 2);
+        for (u32 i = 0; i < 2; ++i) sim::senseMover(r.w, r.movers[i], tuning, r.p[i], r.v[i]);
+    };
+    Run a;
+    build(a, 1);
+    for (int t = 0; t < 150; ++t) tick(a, 0.0f, 0.0f);
+    const f32 floating = swim.floatAt * 1.8f;
+    for (u32 i = 0; i < 2; ++i) {
+        TEST_CHECK(std::abs(depth(a, i) - floating) < 0.15f);
+        TEST_CHECK(sim::swimming(a.movers[i], depth(a, i)) && !sim::underwater(a.movers[i], depth(a, i)));
+    }
+    for (int t = 0; t < 40; ++t) tick(a, 1.0f, 0.0f);
+    for (u32 i = 0; i < 2; ++i) TEST_CHECK(sim::underwater(a.movers[i], depth(a, i)) && std::abs(a.v[i].y + swim.diveSpeed) < 0.4f);
+    for (int t = 0; t < 90; ++t) tick(a, 1.0f, 0.0f); // on the bed
+    for (u32 i = 0; i < 2; ++i) TEST_CHECK(a.p[i].y > -8.0f && depth(a, i) > 6.5f && std::abs(a.v[i].y) < 0.3f);
+    for (int t = 0; t < 30; ++t) tick(a, 0.0f, 1.0f); // forward under water
+    TEST_CHECK(a.p[0].z > 2.0f && a.p[1].z > 2.0f);
+    for (int t = 0; t < 45; ++t) tick(a, -1.0f, 0.0f);
+    for (u32 i = 0; i < 2; ++i) TEST_CHECK(a.p[i].y > -6.5f);
+    f32 highest = -100.0f;
+    for (int t = 0; t < 150; ++t) tick(a, -1.0f, 0.0f), highest = std::max({highest, a.p[0].y, a.p[1].y});
+    for (u32 i = 0; i < 2; ++i) TEST_CHECK(std::abs(depth(a, i) - floating) < 0.15f); // "up" ends at the surface
+    TEST_CHECK(highest < 0.2f);                                                       // and doesn't leap out of it
+
+    // Knocked down in the water: it stays at the surface, limp, and the rest is the same with other threads after a restore
+    physics::PhysicsSnapshot snap;
+    a.w.save(snap);
+    Run b;
+    build(b, 4);
+    b.w.clearBodies();
+    std::vector<u8> bytes;
+    snap.write(bytes);
+    physics::PhysicsSnapshot received;
+    TEST_CHECK(received.read(bytes.data(), bytes.size()) && b.w.restore(received));
+    for (u32 i = 0; i < 2; ++i) b.movers[i] = a.movers[i], b.p[i] = a.p[i], b.v[i] = a.v[i];
+    auto limp = [&](Run& r) {
+        sim::knockRagdoll(r.w, r.movers[1], 200, {2.0f, 0.0f, 0.0f});
+        for (int t = 0; t < 180; ++t) tick(r, 0.0f, 0.0f);
+        Hasher h;
+        r.w.hashState(h);
+        return h.value;
+    };
+    const u64 first = limp(a);
+    f32 lowest = 100.0f, top = -100.0f;
+    for (const Vec3& part : a.movers[1].ragdoll.partPositions) lowest = std::min(lowest, part.y), top = std::max(top, part.y);
+    TEST_CHECK(top > -0.5f && top < 0.4f && lowest > -1.6f);
+    TEST_CHECK(limp(b) == first);
+}
+
+// A block of eight cubes: hits add up, it breaks into bodies in a fixed order, what lay on it falls, the pieces end and never exceed the cap
+TEST_CASE(sim, fracture) {
+    constexpr f32 kDt = 1.0f / 30.0f;
+    const auto corners = [](f32 h) {
+        std::vector<Vec3> c;
+        for (int i = 0; i < 8; ++i) c.push_back({i & 1 ? h : -h, i & 2 ? h : -h, i & 4 ? h : -h});
+        return c;
+    };
+    std::vector<sim::BreakShape> shapes(1);
+    shapes[0].hull = corners(0.5f);
+    for (const Vec3& c : corners(0.25f)) shapes[0].pieces.push_back({c, 0.125f, corners(0.25f)});
+    struct Run {
+        physics::PhysicsWorld w;
+        sim::Pool<sim::Breakable> things;
+        sim::Pool<sim::BreakPiece> pieces;
+        physics::BodyId ball = physics::kInvalidBody, load = physics::kInvalidBody;
+        u32 broken = 0;
+        u32 most = 0;
+    };
+    sim::BreakTuning t;
+    t.life = Ticks{60};
+    t.maxPieces = 12;
+    auto build = [&](Run& r, u32 threads) {
+        r.w.init(256, threads);
+        r.w.setGravity({0.0f, -10.0f, 0.0f});
+        r.w.setContactEvents(2.0f, 16);
+        physics::BodyDesc ground;
+        ground.motion = physics::Motion::Static;
+        ground.position = {0.0f, -0.5f, 0.0f};
+        r.w.createBox({30.0f, 0.5f, 30.0f}, ground);
+        r.things.init(3);
+        r.pieces.init(sim::breakPieceCapacity(t));
+        for (u32 i = 0; i < 3; ++i) { // 2 m blocks standing on the ground
+            sim::Breakable b;
+            b.entity = 10 + i;
+            b.position = {static_cast<f32>(i) * 6.0f, 1.0f, 0.0f};
+            b.scale = {2.0f, 2.0f, 2.0f};
+            sim::createBreakable(r.w, r.things, b, shapes, t);
+        }
+        r.things.endTick();
+        physics::BodyDesc d;
+        d.position = {0.0f, 2.31f, 0.0f};
+        r.load = r.w.createBox({0.3f, 0.3f, 0.3f}, d);
+        d.position = {6.0f, 1.0f, -8.0f};
+        r.ball = r.w.createSphere(0.4f, d);
+    };
+    auto run = [&](Run& r, u32 from, u32 to) {
+        for (u32 tick = from; tick < to; ++tick) {
+            if (tick == 60) r.w.setLinearVelocity(r.ball, {0.0f, 2.0f, 14.0f});
+            if (tick == 90) sim::damageBreakable(*r.things.get({0, 1}), 100.0f, {0.0f, 1.0f, -1.0f});
+            if (tick == 91) sim::damageBreakable(*r.things.get({2, 1}), 100.0f, {12.0f, 1.0f, -1.0f});
+            r.w.step(kDt, 2);
+            sim::hitBreakables(r.w, r.things, t);
+            sim::stepBreakables(r.w, r.things, r.pieces, shapes, t, tick, [&](sim::Id<sim::Breakable>, const sim::Breakable&) { ++r.broken; });
+            sim::senseBreakables(r.w, r.things, r.pieces);
+            r.pieces.endTick([&](sim::BreakPiece& p) { r.w.destroy(p.body); });
+            r.most = std::max(r.most, r.pieces.count());
+        }
+        Hasher h;
+        r.w.hashState(h);
+        r.pieces.hashState(h);
+        for (auto [id, p] : r.pieces) h.add(p.position), h.add(p.piece);
+        return h.value;
+    };
+    Run a;
+    build(a, 1);
+    run(a, 0, 60);
+    TEST_CHECK(a.broken == 0 && std::abs(a.w.position(a.load).y - 2.3f) < 0.02f); // standing on it does no harm
+    TEST_CHECK(!a.w.isActive(a.load));                                            // asleep by now
+    run(a, 60, 89);
+    TEST_CHECK(a.broken == 1 && a.things.get({1, 1})->broken && a.pieces.count() == 8); // the thrown ball
+    for (auto [id, p] : a.pieces) TEST_CHECK(p.thing == 1 && std::abs(p.position.x - 6.0f) < 5.0f && p.position.y > 0.2f);
+    TEST_CHECK(sim::pieceScale(*a.pieces.get({0, 1}), 89, 0.0f, 15) == 1.0f);
+    physics::PhysicsSnapshot snap;
+    a.w.save(snap);
+    Run b;
+    build(b, 4);
+    b.things = a.things, b.pieces = a.pieces, b.broken = a.broken;
+    TEST_CHECK(b.w.restore(snap));
+    const u64 later = run(a, 89, 130);
+    TEST_CHECK(a.broken == 3 && a.most <= sim::breakPieceCapacity(t) && a.pieces.count() <= t.maxPieces);
+    TEST_CHECK(a.w.position(a.load).y < 1.9f); // woke up and fell
+    TEST_CHECK(run(b, 89, 130) == later);
+    run(a, 130, 200);
+    TEST_CHECK(a.pieces.count() == 0 && a.w.bodyCount() == 3); // ground, load, ball
+    sim::mendBreakable(a.w, *a.things.get({1, 1}), shapes[0], t, {6.0f, 1.0f, 0.0f}, {});
+    TEST_CHECK(!a.things.get({1, 1})->broken && a.w.bodyCount() == 4);
 }
 
 } // namespace
