@@ -120,6 +120,30 @@ TEST_CASE(sim, pool) {
     y.hashState(hy);
     TEST_CHECK(hx.value == hy.value);
     TEST_CHECK(x.create().slot == y.create().slot);
+
+    // Saved and loaded: the same pool. Any changed byte either still describes a usable pool or is refused, and then nothing is left in it
+    const reflect::ContainerOps& ops = Pool<Item>::reflectOps();
+    y.destroy(yi[2]);
+    reflect::ByteWriter w;
+    ops.save(&y, w);
+    const std::vector<u8> saved(w.data().begin(), w.data().end());
+    Pool<Item> z;
+    reflect::ByteReader whole(saved.data(), saved.size());
+    TEST_CHECK(ops.load(&z, whole) && whole.atEnd() && z.count() == y.count() && z.create().slot == y.create().slot);
+    for (size_t i = 0; i < saved.size(); ++i)
+        for (const u8 change : {u8(0x01), u8(0x80), u8(0xFF)}) {
+            std::vector<u8> damaged = saved;
+            damaged[i] ^= change;
+            reflect::ByteReader r(damaged.data(), damaged.size());
+            Pool<Item> d;
+            if (!ops.load(&d, r)) {
+                TEST_CHECK(d.capacity() == 0 && d.count() == 0);
+                continue;
+            }
+            for (auto [id, it] : d) it.value = 1;
+            d.endTick();
+            if (d.count() < d.capacity()) d.create();
+        }
 }
 
 TEST_CASE(sim, tick_timer_and_events) {

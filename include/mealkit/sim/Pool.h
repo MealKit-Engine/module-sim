@@ -192,7 +192,7 @@ private:
     template <class V>
     static bool loadVector(PoolVector<V>& v, reflect::ByteReader& r) {
         u32 n = 0;
-        if (!r.value(n)) return false;
+        if (!r.value(n) || n > r.remaining() / sizeof(V)) return false; // before allocating for it
         v.resize(n);
         return n == 0 || r.bytes(v.data(), n * sizeof(V));
     }
@@ -207,10 +207,30 @@ private:
     bool load(reflect::ByteReader& r) {
         // Capacity is reserved up front so there's no mid-tick allocation even after loading
         if (!r.value(m_count) || !loadVector(m_items, r) || !loadVector(m_generations, r) || !loadVector(m_slots, r) ||
-            !loadVector(m_free, r) || !loadVector(m_dying, r))
+            !loadVector(m_free, r) || !loadVector(m_dying, r) || !consistent()) {
+            init(0); // every loop and index below trusts these arrays
             return false;
+        }
         m_free.reserve(m_items.size());
         m_dying.reserve(m_items.size());
+        return true;
+    }
+
+    // The arrays describe the same slots (a snapshot can come from another machine)
+    bool consistent() const {
+        const size_t n = m_items.size();
+        if (m_generations.size() != n || m_slots.size() != n) return false;
+        size_t free = 0, dying = 0;
+        for (const Slot s : m_slots) {
+            if (s > Slot::Dying) return false;
+            free += s == Slot::Free;
+            dying += s == Slot::Dying;
+        }
+        if (m_free.size() != free || m_dying.size() != dying || m_count != n - free) return false;
+        for (const u32 slot : m_free)
+            if (slot >= n || m_slots[slot] != Slot::Free) return false;
+        for (const u32 slot : m_dying)
+            if (slot >= n || m_slots[slot] != Slot::Dying) return false;
         return true;
     }
 
